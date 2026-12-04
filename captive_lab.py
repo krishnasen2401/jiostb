@@ -45,7 +45,34 @@ _running.set()
 NTP_BOUND = False
 
 def get_http_date():
-    return time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+    target_epoch = max(int(time.time()), 1788220800)
+    return time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(target_epoch))
+
+def build_ntp_reply(request_data):
+    """Build an RFC 5905 SNTP server response mirroring client VN within active cert window."""
+    packet = bytearray(48)
+    client_vn = request_data[0] & 0x38
+    packet[0] = (client_vn if client_vn else 0x20) | 0x04  # LI=0, mirror VN (default 4), Mode=4 (server)
+    packet[1] = 2                                          # Stratum 2 (secondary reference)
+    packet[2] = 6                                          # Poll interval
+    packet[3] = 0xEC                                       # Precision (~-20, ~1 us)
+    packet[4:8] = b'\x00\x00\x00\x00'                      # Root Delay = 0
+    packet[8:12] = b'\x00\x00\x00\x01'                     # Root Dispersion
+    packet[12:16] = b'LOCL'                                # Reference ID
+
+    # Enforce active certificate window (September 1, 2026 = 1788220800)
+    # Guarantees both eMudhra (May 2025 - Dec 2028) and RILROOTCA chains are active!
+    now_f = max(time.time(), 1788220800.0)
+    sec = int(now_f) + 2208988800
+    frac = int((now_f % 1.0) * 4294967296)
+    ntp_ts = ((sec << 32) | frac).to_bytes(8, 'big')
+    ref_ts = (((sec - 60) << 32) | frac).to_bytes(8, 'big')
+
+    packet[16:24] = ref_ts                                 # Reference Timestamp
+    packet[24:32] = request_data[40:48]                    # Originate Timestamp (copy client Tx)
+    packet[32:40] = ntp_ts                                 # Receive Timestamp
+    packet[40:48] = ntp_ts                                 # Transmit Timestamp
+    return bytes(packet)
 
 def decode_name(packet, offset):
     labels = []
@@ -228,24 +255,8 @@ def ntp_loop(sock):
         try:
             data, addr = sock.recvfrom(1024)
             if len(data) >= 48:
-                packet = bytearray(48)
-                packet[0] = 0x24
-                packet[1] = 2
-                packet[2] = 6
-                packet[3] = 0xEC
-                packet[4:8] = b'\x00\x00\x00\x01'
-                packet[8:12] = b'\x00\x00\x00\x01'
-                packet[12:16] = b'LOCL'
-                # Enforce active certificate window (September 1, 2026 = 1788220800)
-                # Guarantees both eMudhra (May 2025 - Dec 2028) and RILROOTCA chains are active!
+                sock.sendto(build_ntp_reply(data), addr)
                 target_epoch = max(int(time.time()), 1788220800)
-                now_sec = target_epoch + 2208988800
-                ntp_ts = (now_sec << 32).to_bytes(8, 'big')
-                packet[16:24] = ntp_ts
-                packet[24:32] = data[40:48]
-                packet[32:40] = ntp_ts
-                packet[40:48] = ntp_ts
-                sock.sendto(packet, addr)
                 msg = f"[NTP] Request answered for {addr[0]} (synced clock to active cert epoch {time.strftime('%Y-%m-%d', time.gmtime(target_epoch))})"
                 print(msg, flush=True)
                 try:

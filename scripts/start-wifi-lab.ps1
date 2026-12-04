@@ -30,8 +30,10 @@ Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
 
-# 2. Virtual IP on Hotspot Interface
-Write-Host "[2/4] Setting up Fake ACS IP Aliases on Hotspot..." -ForegroundColor Yellow
+# 2. Stop w32time & Virtual IP on Hotspot Interface
+Write-Host "[2/4] Freeing UDP 123 (w32time) & setting up Fake ACS IP Aliases on Hotspot..." -ForegroundColor Yellow
+Stop-Service w32time -Force -ErrorAction SilentlyContinue
+Set-Service w32time -StartupType Disabled -ErrorAction SilentlyContinue
 $hotspotAdapter = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match 'Direct Virtual|Microsoft Wi-Fi Direct' -or $_.Name -match 'Local Area Connection\*' } | Select-Object -First 1
 
 if ($hotspotAdapter) {

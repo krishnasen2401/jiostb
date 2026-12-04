@@ -61,7 +61,8 @@ try {
 
 # 2. Stop w32time so our NTP server can bind to UDP 123
 Write-Host "[2/5] Stopping Windows Time Service (w32time) for Port 123..." -ForegroundColor Yellow
-Stop-Service w32time -ErrorAction SilentlyContinue
+Stop-Service w32time -Force -ErrorAction SilentlyContinue
+Set-Service w32time -StartupType Disabled -ErrorAction SilentlyContinue
 
 # Quick Heal / Antivirus Firewall check
 $qhProcesses = Get-Process -Name "*quickheal*", "*qh*", "*onlinent*", "*sclnt*" -ErrorAction SilentlyContinue
