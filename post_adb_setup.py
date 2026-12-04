@@ -450,6 +450,19 @@ def step_configure_hotkeys(launcher_pkg="com.spocky.projengmenu"):
         print(f"[*] CleanYourTV key remapper not detected. Remote Home key is natively bound to {launcher_pkg}.")
     print("[+] Raw Mic key (231) preserved for native Bluetooth voice stack!")
 
+def step_configure_ntp():
+    """Repair Jio NTP settings so older/secondhand boxes always sync real-world time."""
+    print("  [*] Configuring public NTP servers (fixing 19.x / missing ntp_server_list lockouts)...")
+    run_adb_shell("settings put global auto_time 0")
+    run_adb_shell("settings put global ntp_server time.google.com")
+    run_adb_shell("settings put global ntp_server_list time.google.com,in.pool.ntp.org,2.in.pool.ntp.org")
+    run_adb_shell("settings put global ntp_timeout 5000")
+    run_adb_shell("settings put global auto_time_zone 1")
+    run_adb_shell("settings put global auto_time 1")
+    dev_date = run_adb_shell("date")
+    if dev_date:
+        print(f"  [+] STB System Clock: {dev_date}")
+
 def step_system_tweaks():
     print("\n" + "=" * 60)
     print("  STEP 5: Applying System UI & Visual Optimizations")
@@ -458,6 +471,8 @@ def step_system_tweaks():
     print("  [*] Bypassing Setup Wizards & marking device as provisioned...")
     run_adb_shell("settings put secure user_setup_complete 1")
     run_adb_shell("settings put global device_provisioned 1")
+
+    step_configure_ntp()
 
     print("  [*] Enforcing Permanent Dark Mode across all menus...")
     run_adb_shell("cmd uimode night yes")
@@ -838,6 +853,7 @@ def main():
         print("=" * 65)
     elif choice == "2":
         step_debloat()
+        step_configure_ntp()
         step_save_credentials(info)
     elif choice == "3":
         step_install_apks()

@@ -19,6 +19,8 @@ import time
 import base64
 import argparse
 
+from captive_lab import build_ntp_reply, get_http_date
+
 try:
     from Crypto.Cipher import AES
     _HAVE_AES = True
@@ -61,6 +63,7 @@ DNS_PORT = 53
 DHCP_PORT = 67
 _running = threading.Event()
 _running.set()
+NTP_BOUND = False
 
 def decode_name(packet, offset):
     labels = []
@@ -103,9 +106,23 @@ def local_dns_answer(query, client_ip):
     answer_count = 0
 
     if qtype == 1 and qclass == 1:
-        if "acs.oss.jio.com" in name:
+        low_name = name.lower()
+        if ("ntp" in low_name or "time." in low_name or "pool" in low_name) and not NTP_BOUND:
+            msg = f"[DNS] {client_ip} queried NTP: {name} -> NODATA (NTP server unbound locally)"
+            print(msg, flush=True)
+            try:
+                with open(DNS_LOG, "a", encoding="utf-8") as lf:
+                    lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+            except Exception:
+                pass
+            header = struct.pack("!HHHHHH", query_id, flags, 1, 0, 0, 0)
+            return header + query[12:question_end]
+
+        if "acs.oss.jio.com" in low_name:
             resolved = FAKE_ACS_IP
-        elif "google" in name or "gstatic" in name:
+        elif "ntp" in low_name or "time." in low_name or "pool" in low_name:
+            resolved = SERVICE_ADDRESS
+        elif "google" in low_name or "gstatic" in low_name:
             resolved = FAKE_GOOGLE_IP
         else:
             resolved = SERVICE_ADDRESS
@@ -160,6 +177,7 @@ def build_dhcp_reply(xid, chaddr, msg_type):
     options.extend(b"\x01\x04" + socket.inet_aton(SUBNET_MASK))
     options.extend(b"\x03\x04" + socket.inet_aton(SERVICE_ADDRESS))
     options.extend(b"\x06\x04" + socket.inet_aton(SERVICE_ADDRESS))
+    options.extend(b"\x2a\x04" + socket.inet_aton(SERVICE_ADDRESS))
     options.extend(b"\xff")
     return header + magic + bytes(options)
 
@@ -195,9 +213,22 @@ def dhcp_loop(sock):
         except Exception:
             continue
 
+def ntp_loop(sock):
+    while _running.is_set():
+        try:
+            data, addr = sock.recvfrom(1024)
+            if len(data) >= 48:
+                sock.sendto(build_ntp_reply(data), addr)
+                print(f"[NTP] Request answered for {addr[0]} (synced to active cert epoch 2026)", flush=True)
+        except socket.timeout:
+            continue
+        except Exception:
+            pass
+
 def handle_http_portal(conn, addr):
     try:
         raw = conn.recv(4096)
+        date_hdr = get_http_date()
         if raw:
             req_line = raw.decode("latin1", errors="replace").split("\r\n")[0]
             if "/ftth/v1/network/check" in req_line:
@@ -205,6 +236,7 @@ def handle_http_portal(conn, addr):
                 body = f'{{"Network":"{token}"}}'.encode("utf-8")
                 resp = (
                     b"HTTP/1.1 200 OK\r\n"
+                    b"Date: " + date_hdr.encode("ascii") + b"\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
                     b"Connection: close\r\n\r\n" + body
@@ -212,8 +244,13 @@ def handle_http_portal(conn, addr):
                 conn.sendall(resp)
                 msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returned forged FTTH netcheck token"
             else:
-                msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204"
-                resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204 (Date: {date_hdr})"
+                resp = (
+                    b"HTTP/1.1 204 No Content\r\n"
+                    b"Date: " + date_hdr.encode("ascii") + b"\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
                 conn.sendall(resp)
             print(msg, flush=True)
             try:
@@ -363,6 +400,34 @@ def main():
                 print(f"[!] Warning: DHCP binding on {SERVICE_ADDRESS}:{DHCP_PORT} failed.", flush=True)
         threading.Thread(target=dhcp_loop, args=(dhcp_sock,), daemon=True).start()
         print("[DHCP] DHCP Server listening on port 67", flush=True)
+
+    # Start NTP Server (UDP 123)
+    try:
+        import subprocess
+        subprocess.run(["sc", "stop", "w32time"], capture_output=True, timeout=5)
+        subprocess.run(["net", "stop", "w32time", "/y"], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+    global NTP_BOUND
+    ntp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ntp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    NTP_BOUND = False
+    try:
+        ntp_sock.bind(('0.0.0.0', 123))
+        NTP_BOUND = True
+    except (PermissionError, OSError) as e:
+        print(f"[!] Warning: Cannot bind 0.0.0.0:123 ({e}). Retrying on {SERVICE_ADDRESS}:123...", flush=True)
+        try:
+            ntp_sock.bind((SERVICE_ADDRESS, 123))
+            NTP_BOUND = True
+        except (PermissionError, OSError):
+            print("[!] Warning: NTP port 123 unavailable (w32time in use). HTTP Date header will provide time sync...", flush=True)
+            ntp_sock = None
+    if ntp_sock and NTP_BOUND:
+        ntp_sock.settimeout(1.0)
+        threading.Thread(target=ntp_loop, args=(ntp_sock,), daemon=True).start()
+        print("[NTP] UDP NTP server listening on port 123", flush=True)
 
     # Start HTTP Portal & Netcheck (Port 80)
     threading.Thread(target=http_portal_loop, daemon=True).start()

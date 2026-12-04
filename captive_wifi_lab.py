@@ -8,6 +8,8 @@ import struct
 import threading
 import time
 
+from captive_lab import build_ntp_reply, get_http_date
+
 try:
     from Crypto.Cipher import AES
     _HAVE_AES = True
@@ -42,6 +44,7 @@ CLIENT_ADDRESS = "192.168.137.19"
 SUBNET_MASK = "255.255.255.0"
 _running = threading.Event()
 _running.set()
+NTP_BOUND = False
 
 def decode_name(packet, offset):
     labels = []
@@ -85,6 +88,18 @@ def local_dns_answer(query, client_ip):
     answer_count = 0
     
     if qtype == 1 and qclass == 1:
+        low_name = name.lower()
+        if ("ntp" in low_name or "time." in low_name or "pool" in low_name) and not NTP_BOUND:
+            msg = f"[DNS] {client_ip} queried NTP: {name} -> NODATA (NTP server unbound locally, avoiding blackhole)"
+            print(msg, flush=True)
+            try:
+                with open(BASE / "captive_wifi_lab.log", "a", encoding="utf-8") as lf:
+                    lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+            except Exception:
+                pass
+            header = struct.pack("!HHHHHH", query_id, flags, 1, 0, 0, 0)
+            return header + query[12:question_end]
+
         if "acs.oss.jio.com" in name:
             # Single Direct DNS Answer: route directly to PC service IP (192.168.137.1)
             # Avoids duplicate simultaneous TCP sockets and CWMP session race conditions
@@ -231,24 +246,7 @@ def ntp_loop(sock):
         try:
             data, addr = sock.recvfrom(1024)
             if len(data) >= 48:
-                packet = bytearray(48)
-                packet[0] = 0x24
-                packet[1] = 2
-                packet[2] = 6
-                packet[3] = 0xEC
-                packet[4:8] = b'\x00\x00\x00\x01'
-                packet[8:12] = b'\x00\x00\x00\x01'
-                packet[12:16] = b'LOCL'
-                # Enforce active certificate window (September 1, 2026 = 1788220800)
-                # Guarantees both eMudhra (May 2025 - Dec 2028) and RILROOTCA chains are active!
-                target_epoch = max(int(time.time()), 1788220800)
-                now_sec = target_epoch + 2208988800
-                ntp_ts = (now_sec << 32).to_bytes(8, 'big')
-                packet[16:24] = ntp_ts
-                packet[24:32] = data[40:48]
-                packet[32:40] = ntp_ts
-                packet[40:48] = ntp_ts
-                sock.sendto(packet, addr)
+                sock.sendto(build_ntp_reply(data), addr)
                 print(f"[NTP] Request answered for {addr[0]} (synced to active cert epoch 2026)", flush=True)
         except socket.timeout:
             continue
@@ -258,6 +256,7 @@ def ntp_loop(sock):
 def handle_http_portal(conn, addr):
     try:
         data = conn.recv(1024)
+        date_hdr = get_http_date()
         if data:
             req_line = data.decode('latin1', errors='ignore').split('\r\n')[0]
             if "network/check" in req_line:
@@ -265,6 +264,7 @@ def handle_http_portal(conn, addr):
                 body = f'{{"Network":"{token}"}}'.encode("utf-8")
                 resp = (
                     b"HTTP/1.1 200 OK\r\n"
+                    b"Date: " + date_hdr.encode("ascii") + b"\r\n"
                     b"Content-Type: application/json\r\n"
                     b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n"
                     b"Connection: close\r\n\r\n" + body
@@ -279,14 +279,19 @@ def handle_http_portal(conn, addr):
                     pass
                 return
             
-            msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204"
+            msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204 (Date: {date_hdr})"
             print(msg, flush=True)
             try:
                 with open(BASE / "captive_wifi_lab.log", "a", encoding="utf-8") as lf:
                     lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
             except Exception:
                 pass
-        resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        resp = (
+            b"HTTP/1.1 204 No Content\r\n"
+            b"Date: " + date_hdr.encode("ascii") + b"\r\n"
+            b"Content-Length: 0\r\n"
+            b"Connection: close\r\n\r\n"
+        )
         conn.sendall(resp)
     except Exception:
         pass
@@ -403,18 +408,30 @@ def main():
     # Ensure Windows Time service does not hold port 123
     try:
         import subprocess
-        subprocess.run(["net", "stop", "w32time"], capture_output=True, timeout=5)
+        subprocess.run(["sc", "stop", "w32time"], capture_output=True, timeout=5)
+        subprocess.run(["net", "stop", "w32time", "/y"], capture_output=True, timeout=5)
     except Exception:
         pass
 
+    global NTP_BOUND
     ntp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ntp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    NTP_BOUND = False
     try:
         ntp.bind(('0.0.0.0', 123))
+        NTP_BOUND = True
+    except (PermissionError, OSError) as e:
+        print(f"[!] Warning: Cannot bind 0.0.0.0:123 ({e}). Retrying on {SERVICE_ADDRESS}:123...", flush=True)
+        try:
+            ntp.bind((SERVICE_ADDRESS, 123))
+            NTP_BOUND = True
+        except Exception as e2:
+            print(f"[!] Warning: NTP port 123 unavailable ({e2}). HTTP Date header will provide time sync...", flush=True)
+            ntp = None
+    if ntp and NTP_BOUND:
         ntp.settimeout(1.0)
         threads.append(threading.Thread(target=ntp_loop, args=(ntp,), daemon=True))
-    except Exception as e:
-        print(f"[!] Warning: NTP port 123 unavailable ({e}). Continuing...", flush=True)
+        print("[NTP] UDP NTP server listening on port 123", flush=True)
 
     # 4. DHCP Server (Gracefully handles Windows Mobile Hotspot ICS coexistence)
     dhcp = None

@@ -436,7 +436,8 @@ def extract_device_info(body_str):
     return info
 
 def get_http_date():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
+    target_epoch = max(int(time.time()), 1788220800)
+    return time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(target_epoch))
 
 def read_http(rf):
     try:
@@ -540,6 +541,11 @@ def init_task_queue(dialect=None):
         (f"{root}.JSTB.FOTA.Disable", "xsd:boolean", "true", False),
         (f"{root}.JioSTB.FOTA.Disable", "xsd:boolean", "true", False),
         (f"{root}.JioSTB.FOTA.Disable", "xsd:string", "true", False),
+
+        # NTP Time Sync Repair (queued after ADB unlock so unsupported trees cannot block ADB)
+        (f"{root}.Time.Enable", "xsd:boolean", "true", False),
+        (f"{root}.Time.NTPServer1", "xsd:string", "time.google.com", False),
+        (f"{root}.Time.NTPServer2", "xsd:string", "in.pool.ntp.org", False),
     ]
     for name, ptype, val, is_adb in candidates:
         q.append({
@@ -675,8 +681,11 @@ def handle(conn, addr):
             start_parallel_adb_poller(addr[0])
     except Exception as e:
         if is_tr069_port:
-            log(f"TLS fail {cid}: {type(e).__name__}: {e}", to_stdout=True)
-            if "CERTIFICATE_UNKNOWN" in str(e) or "SSL" in type(e).__name__:
+            err_str = str(e)
+            log(f"TLS fail {cid}: {type(e).__name__}: {err_str}", to_stdout=True)
+            if "CERTIFICATE_EXPIRED" in err_str.upper():
+                log(f"{cid} [!] CLOCK/NTP MISMATCH: STB clock is outside cert validity window (e.g. 1970 or pre-May 2025). Ensure UDP 123 NTP is reaching captive_lab/captive_wifi_lab and w32time is stopped.", to_stdout=True)
+            if "CERTIFICATE_UNKNOWN" in err_str or "CERTIFICATE_EXPIRED" in err_str.upper() or "SSL" in type(e).__name__:
                 switched_to = switch_client_context(addr[0], client_ctx)
                 if switched_to:
                     log(f"{cid} [!] STB TR-069 rejected active certificate ({get_cert_name(client_ctx)}). Automatically switched to {switched_to} for next connection (retry in ~10s)!", to_stdout=True)
