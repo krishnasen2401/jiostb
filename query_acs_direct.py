@@ -17,6 +17,7 @@ Run EXTRACT_CREDENTIALS.bat once while connected via ADB to generate device_cred
 
 import os
 import json
+import re
 import sys
 import hashlib
 import base64
@@ -31,11 +32,28 @@ MANUFACTURER_KEYS = {
     "3": ("Skyworth", "Rov5Ifozoobeeth8"),
 }
 
+MODEL_SECRET_KEYS = {
+    "JMSD200A": "AiQu4Ahzo1ihoh1e",
+    "JMSC200A": "ShahWieduu4cooja",
+    "JMSB200A": "AaceiraG9Oodaiqu",
+    "JMSK200A": "NzxKpkWaZW2UjtAZ",
+    "JHSL400": "Shaero6oos0zaibe",
+    "JHSA400": "AeD3oowaemoo5oox",
+    "JSTV220": "L3ld9M9b0POON6ZN",
+    "JSTV210": "PESDtzyKXjQdwW3T",
+    "NB2112QB": "Daiboph0aev5Voob",
+    "NB1112MM": "Rewa1moodooxeef4",
+}
+DEFAULT_MSTB_KEY = "Neic6eigoo6quooh"
+
 REAL_ACS_URL = "https://49.40.134.113:8443/ftacs-digest/ACS"
 REAL_ACS_HOST = "acs.oss.jio.com:8443"
 SERIAL_NUMBER = None
 CPE_PASSWORD = None
+RO_ACSDATA = None
+ALL_PASSWORDS = {}
 PRODUCT_CLASS = "JHSD200"
+DEFAULT_SW_VERSION = "STB-JHSD200-11.3.46"
 
 def derive_cpe_password(acsdata, secret_key):
     combined = (acsdata + secret_key).encode("utf-8")
@@ -49,8 +67,11 @@ if os.path.exists(creds_path):
             creds = json.load(f)
             SERIAL_NUMBER = creds.get("serial_number")
             CPE_PASSWORD = creds.get("cpe_password")
+            RO_ACSDATA = creds.get("ro_acsdata")
+            ALL_PASSWORDS = creds.get("all_vendor_passwords") or {}
             PRODUCT_CLASS = creds.get("model", PRODUCT_CLASS)
-            vendor = creds.get("vendor", "SDMC")
+            DEFAULT_SW_VERSION = creds.get("software_version", DEFAULT_SW_VERSION)
+            vendor = creds.get("vendor", "Bluebank")
             print(f"[i] Loaded credentials from device_credentials.json for {SERIAL_NUMBER} ({PRODUCT_CLASS} / {vendor})")
     except Exception as e:
         print(f"[!] Warning reading device_credentials.json: {e}")
@@ -68,25 +89,46 @@ if not SERIAL_NUMBER or not CPE_PASSWORD:
     if not acs_input:
         acs_input = "9e434fa86d4f6ac7"
     
-    print("\nSelect Manufacturer:")
-    print("  1) SDMC     (JHSD200, JMSD200, etc.) [sk: DahWaethuL9xoo3e]")
-    print("  2) Bluebank (JHSB200, JMSB200, etc.) [sk: Hee4Xeigaethaeye]")
-    print("  3) Skyworth (JHSC200, JMSC200, etc.) [sk: Rov5Ifozoobeeth8]")
-    choice = input("Choice [1/2/3, default: 1]: ").strip()
-    vendor_name, sk = MANUFACTURER_KEYS.get(choice, MANUFACTURER_KEYS["1"])
+    print("\nSelect Hardware / Model Key:")
+    print("  1) SDMC     (JHSD200 / JHSC200 Franklin) [sk: DahWaethuL9xoo3e]")
+    print("  2) Bluebank (JHSD200 / JHSB200)          [sk: Hee4Xeigaethaeye]")
+    print("  3) Skyworth (JHSC200 Legacy)             [sk: Rov5Ifozoobeeth8]")
+    print("  4) JMSD200A (MSTB / AirFiber)            [sk: AiQu4Ahzo1ihoh1e]")
+    print("  5) JMSC200A (MSTB)                       [sk: ShahWieduu4cooja]")
+    print("  6) JMSB200A (MSTB)                       [sk: AaceiraG9Oodaiqu]")
+    choice = input("Choice [1-6, default: 1]: ").strip()
+    extra_choices = {
+        "4": ("JMSD200A", MODEL_SECRET_KEYS["JMSD200A"]),
+        "5": ("JMSC200A", MODEL_SECRET_KEYS["JMSC200A"]),
+        "6": ("JMSB200A", MODEL_SECRET_KEYS["JMSB200A"]),
+    }
+    if choice in extra_choices:
+        vendor_name, sk = extra_choices[choice]
+        PRODUCT_CLASS = vendor_name
+    else:
+        vendor_name, sk = MANUFACTURER_KEYS.get(choice, MANUFACTURER_KEYS["1"])
 
     SERIAL_NUMBER = s_input
+    RO_ACSDATA = acs_input
     CPE_PASSWORD = derive_cpe_password(acs_input, sk)
+    ALL_PASSWORDS = {v: derive_cpe_password(acs_input, k) for _, (v, k) in MANUFACTURER_KEYS.items()}
+    for m_name, m_sk in MODEL_SECRET_KEYS.items():
+        ALL_PASSWORDS[m_name] = derive_cpe_password(acs_input, m_sk)
     print(f"[+] Using {vendor_name} key: {sk}")
     print(f"[+] Computed CPE Digest Password: {CPE_PASSWORD}")
 
+SW_VERSION = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_SW_VERSION
 SESSION_ID = "pc_tr069_session_01"
 
-INFORM_XML = f"""<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:cwmp="urn:dslforum-org:cwmp-1-0">
+def wrap_soap(cwmp_id, body_inner):
+    return f"""<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:soap-enc="http://schemas.xmlsoap.org/soap/encoding/" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:cwmp="urn:dslforum-org:cwmp-1-0">
   <soapenv:Header>
-    <cwmp:ID soapenv:mustUnderstand="1">{SESSION_ID}</cwmp:ID>
+    <cwmp:ID soapenv:mustUnderstand="1">{cwmp_id}</cwmp:ID>
   </soapenv:Header>
-  <soapenv:Body>
+  <soapenv:Body>{body_inner}</soapenv:Body>
+</soapenv:Envelope>"""
+
+INFORM_XML = wrap_soap(SESSION_ID, f"""
     <cwmp:Inform>
       <DeviceId>
         <Manufacturer>Reliance Jio</Manufacturer>
@@ -94,40 +136,42 @@ INFORM_XML = f"""<soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soa
         <ProductClass>{PRODUCT_CLASS}</ProductClass>
         <SerialNumber>{SERIAL_NUMBER}</SerialNumber>
       </DeviceId>
-      <Event soapenv:arrayType="cwmp:EventStruct[1]">
+      <Event soap-enc:arrayType="cwmp:EventStruct[1]">
         <EventStruct>
           <EventCode>1 BOOT</EventCode>
           <CommandKey></CommandKey>
         </EventStruct>
       </Event>
       <MaxEnvelopes>1</MaxEnvelopes>
-      <CurrentTime>2026-11-14T12:00:00Z</CurrentTime>
+      <CurrentTime>2026-12-04T22:20:00+05:30</CurrentTime>
       <RetryCount>0</RetryCount>
-      <ParameterList soapenv:arrayType="cwmp:ParameterValueStruct[2]">
+      <ParameterList soap-enc:arrayType="cwmp:ParameterValueStruct[4]">
+        <ParameterValueStruct>
+          <Name>Device.DeviceInfo.HardwareVersion</Name>
+          <Value xsi:type="xsd:string">amlogic</Value>
+        </ParameterValueStruct>
         <ParameterValueStruct>
           <Name>Device.DeviceInfo.SoftwareVersion</Name>
-          <Value xsi:type="xsd:string" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">11.3.46</Value>
+          <Value xsi:type="xsd:string">{SW_VERSION}</Value>
+        </ParameterValueStruct>
+        <ParameterValueStruct>
+          <Name>Device.DeviceInfo.ProvisioningCode</Name>
+          <Value xsi:type="xsd:string">{SW_VERSION}</Value>
         </ParameterValueStruct>
         <ParameterValueStruct>
           <Name>Device.ManagementServer.ConnectionRequestURL</Name>
-          <Value xsi:type="xsd:string" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">http://192.168.29.10:7547/tr069</Value>
+          <Value xsi:type="xsd:string">http://192.168.50.2:7547/tr069</Value>
         </ParameterValueStruct>
       </ParameterList>
-    </cwmp:Inform>
-  </soapenv:Body>
-</soapenv:Envelope>"""
+    </cwmp:Inform>""")
 
 def main():
     print("=" * 60)
     print("  Jio STB Standalone ACS Query (TR-069 CWMP)")
     print(f"  Target:   {REAL_ACS_URL}")
     print(f"  Serial:   {SERIAL_NUMBER}")
-    print(f"  Password: {CPE_PASSWORD}")
+    print(f"  Model:    {PRODUCT_CLASS} | Reported SW: {SW_VERSION}")
     print("=" * 60)
-
-    session = requests.Session()
-    session.verify = False
-    session.auth = HTTPDigestAuth(SERIAL_NUMBER, CPE_PASSWORD)
 
     headers = {
         "Host": REAL_ACS_HOST,
@@ -137,31 +181,85 @@ def main():
         "Connection": "keep-alive"
     }
 
+    raw_candidates = []
+    if RO_ACSDATA:
+        m_up = (PRODUCT_CLASS or "").strip().upper()
+        if m_up in MODEL_SECRET_KEYS:
+            raw_candidates.append(derive_cpe_password(RO_ACSDATA, MODEL_SECRET_KEYS[m_up]))
+    raw_candidates.append(CPE_PASSWORD)
+    raw_candidates.extend(ALL_PASSWORDS.values())
+    if RO_ACSDATA:
+        for _, sk in MANUFACTURER_KEYS.values():
+            raw_candidates.append(derive_cpe_password(RO_ACSDATA, sk))
+        for sk in MODEL_SECRET_KEYS.values():
+            raw_candidates.append(derive_cpe_password(RO_ACSDATA, sk))
+        raw_candidates.append(derive_cpe_password(RO_ACSDATA, DEFAULT_MSTB_KEY))
+    pw_candidates = list(dict.fromkeys(p for p in raw_candidates if p))
+
     try:
-        print("[*] Sending CWMP Inform to Jio ACS...")
-        resp = session.post(REAL_ACS_URL, data=INFORM_XML.encode("utf-8"), headers=headers, timeout=12)
+        session = None
+        resp = None
+        for idx, pw in enumerate(pw_candidates):
+            s = requests.Session()
+            s.verify = False
+            s.auth = HTTPDigestAuth(SERIAL_NUMBER, pw)
+            if idx == 0:
+                print("[*] Sending CWMP Inform to Jio ACS...")
+            else:
+                print(f"[*] Retrying CWMP Inform with fallback vendor key #{idx}...")
+            resp = s.post(REAL_ACS_URL, data=INFORM_XML.encode("utf-8"), headers=headers, timeout=12)
+            if resp.status_code != 401:
+                session = s
+                break
+            print(f"[-] HTTP 401 Unauthorized for password candidate #{idx}.")
+
+        if resp is None:
+            return
         print(f"[+] HTTP Status: {resp.status_code}")
-        print(f"[+] Response Headers:")
-        for k, v in resp.headers.items():
-            print(f"    {k}: {v}")
 
         if resp.status_code == 200:
-            print("\n[+] Success! ACS Response Payload:")
-            print(resp.text[:2000])
-            
-            # Send empty POST to continue TR-069 session handshake
-            print("\n[*] Sending Empty POST to fetch server tasks...")
-            empty_resp = session.post(REAL_ACS_URL, data="", headers=headers, timeout=12)
-            print(f"[+] HTTP Status: {empty_resp.status_code}")
-            if empty_resp.text:
-                print("[+] ACS Task Payload:")
-                print(empty_resp.text)
-            else:
-                print("[+] ACS returned empty body (no pending jobs).")
+            print("[+] Digest Authentication Successful! cwmp:InformResponse received.")
+            next_body = ""
+            for step in range(1, 15):
+                r = session.post(REAL_ACS_URL, data=next_body.encode("utf-8"), headers=headers, timeout=12)
+                print(f"[Step {step}] HTTP Status: {r.status_code}")
+                if r.status_code == 204:
+                    print("[+] ACS returned 204 No Content - Session complete (no further RPCs).")
+                    break
+                if r.status_code != 200:
+                    print(f"[!] Unexpected status {r.status_code}:\n{r.text[:400]}")
+                    break
+
+                txt = r.text
+                m = re.search(r'<cwmp:ID[^>]*>([^<]+)</cwmp:ID>', txt)
+                cid = m.group(1) if m else "1"
+                print(txt)
+
+                if "<cwmp:Download" in txt:
+                    urls = re.findall(r'<URL>([^<]+)</URL>', txt)
+                    for u in urls:
+                        print(f"\n>>> [FOUND] FIRMWARE DOWNLOAD URL: {u}\n")
+                    break
+                elif "<cwmp:SetParameterValues" in txt:
+                    next_body = wrap_soap(cid, "<cwmp:SetParameterValuesResponse><Status>0</Status></cwmp:SetParameterValuesResponse>")
+                elif "<cwmp:SetParameterAttributes" in txt:
+                    next_body = wrap_soap(cid, "<cwmp:SetParameterAttributesResponse/>")
+                elif "<cwmp:GetParameterAttributes" in txt:
+                    names = re.findall(r'<string>([^<]+)</string>', txt)
+                    structs = "".join(
+                        f"<ParameterAttributeStruct><Name>{n}</Name><Notification>0</Notification>"
+                        f"<AccessList soap-enc:arrayType=\"xsd:string[0]\"/></ParameterAttributeStruct>"
+                        for n in names
+                    )
+                    next_body = wrap_soap(cid, f"<cwmp:GetParameterAttributesResponse><ParameterList soap-enc:arrayType=\"cwmp:ParameterAttributeStruct[{len(names)}]\">{structs}</ParameterList></cwmp:GetParameterAttributesResponse>")
+                elif "<cwmp:GetParameterValues" in txt:
+                    next_body = wrap_soap(cid, "<cwmp:GetParameterValuesResponse><ParameterList soap-enc:arrayType=\"cwmp:ParameterValueStruct[0]\"/></cwmp:GetParameterValuesResponse>")
+                else:
+                    next_body = ""
         elif resp.status_code == 204:
             print("[+] Status 204 No Content - Session accepted, no update pending for this build.")
         elif resp.status_code == 401:
-            print("[-] HTTP 401 Unauthorized. Authentication failed. Check your Serial Number and ro.acsdata / secret key.")
+            print("[-] HTTP 401 Unauthorized across all derived vendor passwords.")
         else:
             print(f"[!] Unexpected status {resp.status_code}:\n{resp.text}")
 

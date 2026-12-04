@@ -15,10 +15,25 @@ import os
 import sys
 
 MANUFACTURER_KEYS = {
-    "SDMC": "DahWaethuL9xoo3e",      # JHSD200, JMSD200, etc.
-    "Bluebank": "Hee4Xeigaethaeye",  # JHSB200, JMSB200, etc.
-    "Skyworth": "Rov5Ifozoobeeth8",  # JHSC200, JMSC200, etc.
+    "SDMC": "DahWaethuL9xoo3e",      # Franklin SDMC (JHSD200, JHSC200)
+    "Bluebank": "Hee4Xeigaethaeye",  # Franklin Bluebank (JHSD200, JHSB200)
+    "Skyworth": "Rov5Ifozoobeeth8",  # Skyworth Legacy (JHSC200, JMSC200)
 }
+
+# Per-model keys from SecretKeyGeneration.generatePasswordForNvidia (TR069.apk)
+MODEL_SECRET_KEYS = {
+    "JMSD200A": "AiQu4Ahzo1ihoh1e",
+    "JMSC200A": "ShahWieduu4cooja",
+    "JMSB200A": "AaceiraG9Oodaiqu",
+    "JMSK200A": "NzxKpkWaZW2UjtAZ",
+    "JHSL400": "Shaero6oos0zaibe",
+    "JHSA400": "AeD3oowaemoo5oox",
+    "JSTV220": "L3ld9M9b0POON6ZN",
+    "JSTV210": "PESDtzyKXjQdwW3T",
+    "NB2112QB": "Daiboph0aev5Voob",
+    "NB1112MM": "Rewa1moodooxeef4",
+}
+DEFAULT_MSTB_KEY = "Neic6eigoo6quooh"
 
 def get_adb_binary():
     local_adb = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "adb.exe")
@@ -37,13 +52,28 @@ def run_adb(cmd):
 
 def detect_vendor(model, device, manufacturer):
     combined = f"{model} {device} {manufacturer}".upper()
-    if any(k in combined for k in ["JHSD", "JMSD", "SDMC"]):
-        return "SDMC"
-    elif any(k in combined for k in ["JHSC", "JMSC", "SKYWORTH"]):
+    if "BLUEBANK" in combined:
+        return "Bluebank"
+    if "SKYWORTH" in combined:
         return "Skyworth"
-    elif any(k in combined for k in ["JHSB", "JMSB", "BLUEBANK"]):
+    if "SDMC" in combined:
+        return "SDMC"
+    if any(k in combined for k in ["JHSD", "JMSD"]):
+        return "SDMC"
+    elif any(k in combined for k in ["JHSC", "JMSC"]):
+        return "Skyworth"
+    elif any(k in combined for k in ["JHSB", "JMSB"]):
         return "Bluebank"
     return "SDMC"
+
+def resolve_secret_key(model, vendor):
+    m_up = (model or "").strip().upper()
+    if m_up in MODEL_SECRET_KEYS:
+        return MODEL_SECRET_KEYS[m_up]
+    for key_model, sk in MODEL_SECRET_KEYS.items():
+        if key_model in m_up:
+            return sk
+    return MANUFACTURER_KEYS.get(vendor, MANUFACTURER_KEYS["SDMC"])
 
 def derive_cpe_password(acsdata, secret_key):
     combined = (acsdata + secret_key).encode("utf-8")
@@ -81,7 +111,7 @@ def main():
     acsdata = run_adb("getprop ro.acsdata")
 
     vendor = detect_vendor(model, device, manufacturer)
-    secret_key = MANUFACTURER_KEYS.get(vendor, MANUFACTURER_KEYS["SDMC"])
+    secret_key = resolve_secret_key(model, vendor)
 
     print(f"[+] Device Serial:   {serial}")
     print(f"[+] Product Model:   {model} ({device})")
@@ -97,8 +127,11 @@ def main():
     cpe_password = derive_cpe_password(acsdata, secret_key)
     print(f"[+] Derived CPE PW:  {cpe_password}")
 
-    # Compute passwords for all vendors for reference
+    # Compute passwords for all vendor & per-model keys for reference
     all_passwords = {v: derive_cpe_password(acsdata, k) for v, k in MANUFACTURER_KEYS.items()}
+    for m_name, m_sk in MODEL_SECRET_KEYS.items():
+        all_passwords[m_name] = derive_cpe_password(acsdata, m_sk)
+    all_passwords["MSTB_Default"] = derive_cpe_password(acsdata, DEFAULT_MSTB_KEY)
 
     creds = {
         "serial_number": serial,
