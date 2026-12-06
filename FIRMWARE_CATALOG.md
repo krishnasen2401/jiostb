@@ -22,7 +22,9 @@ The **Franklin** platform is powered by the Amlogic S905X2 SoC and unified acros
 
 | Model Code | Device Target | Firmware Version | Android OS | Package Size | Direct Download URL |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **S002C_45** | JHS C200 v3 (`franklin_sdmc`) | `11.4.5` *(Partial OTA)* | **Android 11** | **98,118,159 bytes** (~93.6 MB) | [Download](https://fota.slv.kai.jiophone.net/BHTS/DIN1052/S002C_45/OFdvLmgGAd.zip) |
 | **S002C_346** | JHS C200 v3 (Franklin) | `11.3.46` | **Android 11** | **793,653,970 bytes** (~756.9 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN1002/S002C_346/WXEZDhIFQy.zip) |
+| **S002B_346** | JHS B200 / JHS C200 v2 (Skyworth) | `11.3.46` | **Android 11** | **792,898,773 bytes** (~756.2 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN1004/S002B_346/HegAstkQIi.zip) |
 | **B002D_346** | JHS D200 v2 / JHS C200 | `11.3.46` | **Android 11** | **792,359,990 bytes** (~792.3 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN995/B002D_346/qdOdPlaXso.zip) |
 | **S002C_294** | JHS C200 v3 (Franklin) | `11.2.94` | **Android 11** | **801,465,611 bytes** (~764.3 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN733/S002C_294/OBcaMhIc1i.zip) |
 | **S002B_294** | JHS C200 v2 (Franklin) | `11.2.94` | **Android 11** | **800,621,854 bytes** (~763.5 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN738/S002B_294/LU831C61cr.zip) |
@@ -47,6 +49,15 @@ The **Franklin** platform is powered by the Amlogic S905X2 SoC and unified acros
 | **D002D_11** | JHS D200 (Bluebank) | `10.0.11` | **Android 10** | **671,675,584 bytes** (~640.6 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN59/D002D_11/zMbiKlmKfm.zip) |
 | **S002B_011** | JHS C200 v2 (Franklin) | `10.0.11` | **Android 10** | **660,434,570 bytes** (~629.8 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN62/S002B_011/AfblteoWZe.zip) |
 | **JHSD200 v1** | JHS D200 v1 (Droidlogic) | `5.7.1` | **Android 9 (Pie)** | **533,312,179 bytes** (~533.3 MB) | [Download](http://fota.slv.fxd.jiophone.net/STB/Droidlogic/JHSD200/STB-JHSD200-5.7.1.zip) |
+
+> [!WARNING]
+> **`S002C_45` (`11.4.5`) Notice:** `OFdvLmgGAd.zip` is an **incremental block OTA** built on top of `S002C_346` (`11.3.46`). Its updated `/system/lib/libtr069client.so` sets `CURLOPT_CAPATH = NULL` alongside `CURLOPT_CAINFO = /etc/security/cacerts/470af086.0`, restricting TR-069 TLS verification strictly to `CN=RILROOTCA` (blocking local MITM ACS unlock on locked `11.4.5+` units).
+
+### B. ACS-Pushed System APKs (CDN)
+
+| Target | Package / App Name | Version | Package Size | Direct Download URL |
+| :--- | :--- | :--- | :--- | :--- |
+| **JHSB200 (Skyworth A11)** | `com.rjl.mobileremote` (`MobileRemoteServer`) | `18.2.04` | **6,247,879 bytes** (~5.96 MB) | [Download](http://jiostb.cdn.jio.com/stbv/Skyworth-X2-Signed-A11_2026-10-08-17_45_10.apk) |
 
 ---
 
