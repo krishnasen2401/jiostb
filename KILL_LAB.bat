@@ -6,7 +6,7 @@ if %errorLevel% neq 0 (
 )
 
 echo Cleaning up captive lab and mock ACS processes...
-powershell -NoProfile -Command "Get-NetTCPConnection -LocalPort 443,7443,7547,8080,8443,9443 -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force -ErrorAction SilentlyContinue }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "& { . '%~dp0scripts\lab-helpers.ps1'; Stop-LabPortProcesses -TcpPorts @(443,7443,7547,8080,8443,9443) -KillAnyOnPort }"
 powershell -NoProfile -Command "Get-Process python -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*mock_acs*' -or $_.MainWindowTitle -like '*captive_lab*' } | Stop-Process -Force -ErrorAction SilentlyContinue"
 powershell -NoProfile -Command "if (Test-Path 'captive-lab.pid') { Remove-Item 'captive-lab.pid' -Force }"
 powershell -NoProfile -Command "if (Test-Path 'original_repo\captive-lab.pid') { Remove-Item 'original_repo\captive-lab.pid' -Force }"
