@@ -70,12 +70,12 @@ function Stop-LabPortProcesses {
         } catch {}
     }
 
-    foreach ($pId in ($portPids | Select-Object -Unique)) {
-        if ($pId -and $pId -gt 4 -and $pId -ne $PID) {
+    foreach ($ownerPid in ($portPids | Select-Object -Unique)) {
+        if ($ownerPid -and $ownerPid -gt 4 -and $ownerPid -ne $PID) {
             if ($KillAnyOnPort) {
-                Stop-Process -Id $pId -Force -ErrorAction SilentlyContinue
+                Stop-Process -Id $ownerPid -Force -ErrorAction SilentlyContinue
             } else {
-                $proc = Get-Process -Id $pId -ErrorAction SilentlyContinue
+                $proc = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
                 if ($proc -and $proc.ProcessName -like '*python*') {
                     Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
                 }
