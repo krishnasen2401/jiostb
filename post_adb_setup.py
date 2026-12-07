@@ -26,6 +26,9 @@ MANUFACTURER_KEYS = {
 }
 
 # Essential bloatware to disable/freeze (Safe for all models)
+# NOTE: com.jio.tr069client and com.jio.store are NOW disabled by default
+# because leaving TR-069 + JioStore enabled on 11.3.46 allowed silent 11.4.5 updates!
+# Use Action [6] (Package Manager) or Action [5] anytime to restore any package individually.
 SAFE_DEBLOAT_PACKAGES = [
     # Iwedia OTA updaters (Freezes background OTAs on JHS series)
     "com.iwedia.updateservice",
@@ -36,10 +39,19 @@ SAFE_DEBLOAT_PACKAGES = [
     "com.jio.httpupdate",
     "com.jio.usbupdate",
     "com.rjil.jio.stb.commandreceiver",
-    # Jio Ads & Content injection
+    # TR-069 & JioStore (Disabled by default to prevent silent 11.3.46 -> 11.4.5 OTA pushes)
+    "com.jio.tr069client",
+    "insight.tr069.client",
+    "com.jio.store",
+    # Jio Ads & Content injection / Promo screensavers / Inactivity sleep popup
     "com.jio.stbadservice",
     "com.jio.bioscopecontentservice",
     "com.jio.screensaver",
+    "com.jio.stb.screensaver",
+    "com.jio.stb.screens",
+    "com.jiostb.inactivitytimer",
+    "com.jio.stb.bot",
+    "com.jio.stb.hotellauncher",
     # Telemetry, trackers & background schedulers
     "com.jio.jiobackgroundscheduler",
     "com.jio.backgroundscheduler",
@@ -48,19 +60,15 @@ SAFE_DEBLOAT_PACKAGES = [
     "com.jio.adc.aka",
     "com.jio.systemstats",
     "com.rjil.jiostblogservice",
+    "com.rjil.podlogservice",
     "com.jio.stb.remotediagnose",
     "com.jio.universalsetup",
     "com.netflix.partnertoken",
-    # NOTE: com.jio.store is intentionally EXCLUDED from debloat
-    # because Jio STBs lack Google Play Services (GMS). JioStore provides
-    # official GMS-independent builds of Zee5, SonyLIV, SunNXT, etc.
 ]
 
 # Packages that must NEVER be disabled on JHS/JMS boxes
 PROTECTED_PACKAGES = [
-    "com.jio.tr069client",       # Keeps TCP 5555 ADB alive on boot!
     "com.media.jio.sso.stb",     # Required for JioTV+ & LiveTV login!
-    "com.jio.store",             # Required for non-GMS TV apps (Zee5, SonyLIV)!
 ]
 
 def get_adb_binary():
@@ -123,11 +131,15 @@ def get_installed_home_packages():
         "com.jio.jiolauncher",
         "com.google.android.tvlauncher",
         "com.jio.media.ondemand",
+        "com.jio.stb.screens",
     ]
     installed = get_installed_packages()
     for k in known_candidates:
         if k in installed:
             home_pkgs.add(k)
+    for pkg in installed:
+        if "bluebank" in pkg.lower() and "launcher" in pkg.lower():
+            home_pkgs.add(pkg)
     return home_pkgs
 
 def check_connection():
@@ -242,14 +254,15 @@ def step_debloat():
             try: run_adb_shell(f"pm clear {ota_pkg}")
             except Exception: pass
 
-    print("[+] OTA Updaters frozen. Your box will NEVER auto-update or lose ADB!")
-
-    # Preserve and re-enable JioStore if present
-    if "com.jio.store" in installed:
-        try: run_adb_shell(f"pm unsuspend --user 0 com.jio.store")
-        except Exception: pass
-        run_adb_shell("pm enable com.jio.store")
-        print("[+] JioStore preserved/active (Required for official non-GMS Zee5, SonyLIV, SunNXT).")
+    run_adb_shell("settings put global ota_disable_automatic_update 1")
+    run_adb_shell("settings put global package_verifier_enable 0")
+    run_adb_shell("settings put global package_verifier_user_consent 0")
+    run_adb_shell("settings put secure screensaver_enabled 0")
+    run_adb_shell("settings put secure screensaver_activate_on_dock 0")
+    run_adb_shell("settings put secure screensaver_activate_on_sleep 0")
+    print("[+] OTA Updaters, com.jio.tr069client, and com.jio.store frozen (blocks silent 11.4.5 updates).")
+    print("[+] Package Verifier deadlock & promo screensaver timers disabled.")
+    print("[*] Tip: Use Action [6] Package Manager anytime if you want to restore any package individually.")
 
 def enable_accessibility_service(service_name):
     """Safely appends an accessibility service without overwriting or disabling existing services."""
@@ -271,6 +284,130 @@ def disable_accessibility_service(service_name):
         services.remove(service_name)
     new_a11y = ":".join(services) if services else "null"
     run_adb_shell(f'settings put secure enabled_accessibility_services "{new_a11y}"')
+
+INSTALL_PERMISSION_PKGS = [
+    "io.github.wingedpanther.openshelf",  # OpenShelf
+    "cm.aptoidetv.pt",                    # Aptoide TV
+    "com.phlox.tvwebbrowser",             # TV Bro
+    "com.hamondev.shevery",               # Shevery
+    "com.shevery",                        # Shevery (alt package ID)
+    "com.aurora.store",                   # Aurora Store
+    "dev.imranr.obtainium",               # Obtainium
+    "org.fdroid.fdroid",                  # F-Droid
+    "org.localsend.localsend_app",        # LocalSend
+    "com.aefyr.sai",                      # SAI Split Installer
+    "com.rhythm.installer",               # Universal Installer
+    "com.cxinventor.file.explorer",       # Cx File Explorer
+    "com.lonelycatgames.Xplore",          # X-plore File Manager
+    "com.mixplorer",                      # MiXplorer
+    "com.liskovsoft.smarttubetv",         # SmartTube (self-updates)
+    "com.liskovsoft.smarttubetv.beta",    # SmartTube Beta
+    "com.google.android.documentsui",     # Files UI
+    "com.android.documentsui",            # AOSP Files UI
+]
+
+_STORAGE_PERMS = [
+    "android.permission.READ_EXTERNAL_STORAGE",
+    "android.permission.WRITE_EXTERNAL_STORAGE",
+]
+
+PREGRANT_PERMISSIONS = {
+    "io.github.wingedpanther.openshelf": {"pm": _STORAGE_PERMS, "appops": ["REQUEST_INSTALL_PACKAGES"]},
+    "cm.aptoidetv.pt": {"pm": _STORAGE_PERMS, "appops": ["REQUEST_INSTALL_PACKAGES"]},
+    "com.phlox.tvwebbrowser": {"pm": _STORAGE_PERMS, "appops": ["REQUEST_INSTALL_PACKAGES"]},
+    "com.hamondev.shevery": {
+        "pm": _STORAGE_PERMS + ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["REQUEST_INSTALL_PACKAGES", "SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS", "MANAGE_EXTERNAL_STORAGE", "WRITE_SETTINGS"],
+        "whitelist": True,
+    },
+    "com.shevery": {
+        "pm": _STORAGE_PERMS + ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["REQUEST_INSTALL_PACKAGES", "SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS", "MANAGE_EXTERNAL_STORAGE", "WRITE_SETTINGS"],
+        "whitelist": True,
+    },
+    "com.spocky.projengmenu": {
+        "pm": _STORAGE_PERMS + ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS", "WRITE_SETTINGS"],
+        "whitelist": True,
+    },
+    "com.klevico.monet": {
+        "pm": _STORAGE_PERMS + ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS"],
+        "whitelist": True,
+    },
+    "com.atroc.tvhome": {
+        "pm": ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["SYSTEM_ALERT_WINDOW", "GET_USAGE_STATS"],
+        "whitelist": True,
+    },
+    "io.github.sds100.keymapper": {
+        "pm": ["android.permission.WRITE_SECURE_SETTINGS"],
+        "appops": ["SYSTEM_ALERT_WINDOW"],
+        "whitelist": True,
+    },
+    "dev.dedsec.micbridge": {"appops": ["SYSTEM_ALERT_WINDOW"], "whitelist": True},
+    "com.google.android.apps.mediashell": {
+        "pm": [
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.RECORD_AUDIO",
+        ],
+        "whitelist": True,
+    },
+    "com.gathin.tvhome": {"pm": _STORAGE_PERMS, "appops": ["SYSTEM_ALERT_WINDOW"], "whitelist": True},
+}
+
+def grant_required_permissions(extra_pkgs=None):
+    """Pre-grant install (REQUEST_INSTALL_PACKAGES), storage, overlay, and secure settings permissions."""
+    installed = get_installed_packages()
+    granted_pkgs = []
+
+    for pkg in INSTALL_PERMISSION_PKGS:
+        if pkg in installed:
+            run_adb_shell(f"appops set {pkg} REQUEST_INSTALL_PACKAGES allow")
+            for perm in _STORAGE_PERMS:
+                run_adb_shell(f"pm grant {pkg} {perm}")
+            granted_pkgs.append(pkg)
+
+    for pkg, spec in PREGRANT_PERMISSIONS.items():
+        if pkg not in installed:
+            continue
+        for perm in spec.get("pm", []):
+            run_adb_shell(f"pm grant {pkg} {perm}")
+        for op in spec.get("appops", []):
+            run_adb_shell(f"appops set {pkg} {op} allow")
+        if spec.get("whitelist"):
+            run_adb_shell(f"dumpsys deviceidle whitelist +{pkg}")
+        if pkg not in granted_pkgs:
+            granted_pkgs.append(pkg)
+
+    for pkg in (extra_pkgs or []):
+        p = pkg.strip()
+        if not p:
+            continue
+        run_adb_shell(f"appops set {p} REQUEST_INSTALL_PACKAGES allow")
+        run_adb_shell(f"appops set {p} MANAGE_EXTERNAL_STORAGE allow")
+        for perm in _STORAGE_PERMS:
+            run_adb_shell(f"pm grant {p} {perm}")
+        granted_pkgs.append(p)
+
+    print(f"  [+] Pre-granted install & required permissions for {len(granted_pkgs)} installed app(s).")
+    return granted_pkgs
+
+def step_grant_permissions_menu():
+    print("\n" + "=" * 65)
+    print("  GRANT INSTALL & RUNTIME PERMISSIONS")
+    print("=" * 65)
+    print("  [1] Pre-grant Install & Runtime Permissions for ALL Required / Installed Apps")
+    print("  [2] Grant Install Unknown Apps + Storage for a Custom Package Name")
+    print("  [0] Return to Main Menu")
+    sub = input("\nEnter choice [0-2, default: 1]: ").strip() or "1"
+    if sub == "1":
+        grant_required_permissions()
+    elif sub == "2":
+        pkg = input("  Enter package name (e.g. com.lonelycatgames.Xplore): ").strip()
+        if pkg:
+            grant_required_permissions(extra_pkgs=[pkg])
 
 def step_install_apks():
     print("\n" + "=" * 60)
@@ -306,21 +443,15 @@ def step_install_apks():
             continue
 
         print(f"  [*] Installing {label}...", end=" ", flush=True)
-        res = run_adb(["install", "-r", path], timeout=35)
+        res = run_adb(["install", "-r", "-g", path], timeout=35)
+        if "Success" not in res:
+            res = run_adb(["install", "-r", path], timeout=35)
         if "Success" in res:
             print("SUCCESS")
         else:
             print(f"FAILED ({res})")
 
-    # Pre-grant installer permissions and secure settings
-    run_adb_shell("appops set io.github.wingedpanther.openshelf REQUEST_INSTALL_PACKAGES allow")
-    run_adb_shell("appops set cm.aptoidetv.pt REQUEST_INSTALL_PACKAGES allow")
-    run_adb_shell("appops set com.phlox.tvwebbrowser REQUEST_INSTALL_PACKAGES allow")
-    run_adb_shell("pm grant io.github.sds100.keymapper android.permission.WRITE_SECURE_SETTINGS")
-    run_adb_shell("pm grant com.spocky.projengmenu android.permission.WRITE_SECURE_SETTINGS")
-    run_adb_shell("pm grant com.klevico.monet android.permission.WRITE_SECURE_SETTINGS")
-    run_adb_shell("pm grant com.atroc.tvhome android.permission.WRITE_SECURE_SETTINGS")
-    run_adb_shell("appops set com.atroc.tvhome SYSTEM_ALERT_WINDOW allow")
+    grant_required_permissions()
 
     # Enable MicBridge accessibility service safely if installed
     mb_check = run_adb_shell("pm list packages dev.dedsec.micbridge")
@@ -412,6 +543,7 @@ def step_configure_launcher():
         run_adb_shell("am start -n com.spocky.projengmenu/.ui.home.MainActivity")
         print("[+] Projectivy Launcher activated and running on TV screen!")
 
+    run_adb_shell(f"dumpsys deviceidle whitelist +{launcher_pkg}")
     return launcher_pkg
 
 def step_configure_hotkeys(launcher_pkg="com.spocky.projengmenu"):
@@ -468,9 +600,14 @@ def step_system_tweaks():
     print("  STEP 5: Applying System UI & Visual Optimizations")
     print("=" * 60)
 
-    print("  [*] Bypassing Setup Wizards & marking device as provisioned...")
+    print("  [*] Bypassing Setup Wizards, package verifier & marking device as provisioned...")
     run_adb_shell("settings put secure user_setup_complete 1")
     run_adb_shell("settings put global device_provisioned 1")
+    run_adb_shell("settings put global package_verifier_enable 0")
+    run_adb_shell("settings put global package_verifier_user_consent 0")
+    run_adb_shell("settings put secure screensaver_enabled 0")
+    run_adb_shell("settings put secure screensaver_activate_on_dock 0")
+    run_adb_shell("settings put secure screensaver_activate_on_sleep 0")
 
     step_configure_ntp()
 
@@ -569,99 +706,195 @@ def step_manage_jiostore_apps():
     else:
         print("[*] Returning to main menu.")
 
-def step_package_manager():
-    while True:
-        print("\n" + "=" * 65)
-        print("  PACKAGE MANAGER: Enable / Disable Control Center")
-        print("=" * 65)
-        print("  [1] Freeze / Disable ALL Bloatware Packages (Safe Debloat)")
-        print("  [2] Unfreeze / Enable ALL Stock Packages (Restore all services)")
-        print("  [3] Toggle JioStore (com.jio.store)")
-        print("  [4] Toggle TR-069 Client (com.jio.tr069client) [Required for ADB on JHS!]")
-        print("  [5] Toggle Jio Voice Assistant (com.android.app.jio.voiceassist)")
-        print("  [6] Scan & Show Status of all Jio/Iwedia packages")
-        print("  [7] On-Device Shizuku + Hail/Canta TV Management Guide (No PC needed)")
-        print("  [8] Return to Main Menu")
+def disable_package(pkg):
+    """Safely suspend, disable for user 0, and force-stop a package."""
+    try:
+        run_adb_shell(f"pm suspend --user 0 {pkg}")
+    except Exception:
+        pass
+    out = run_adb_shell(f"pm disable-user --user 0 {pkg}")
+    try:
+        run_adb_shell(f"am force-stop {pkg}")
+    except Exception:
+        pass
+    return out
 
-        sub = input("\nEnter choice [1-8, default: 8]: ").strip()
-        if not sub or sub == "8":
+def restore_package(pkg):
+    """Re-install existing system package (if user-0 uninstalled), unsuspend, and enable it."""
+    try:
+        run_adb_shell(f"cmd package install-existing {pkg}")
+    except Exception:
+        pass
+    try:
+        run_adb_shell(f"pm unsuspend --user 0 {pkg}")
+    except Exception:
+        pass
+    out = run_adb_shell(f"pm enable {pkg}")
+    return out
+
+def get_disabled_or_uninstalled_packages():
+    """Return sorted list of packages disabled for user 0 or uninstalled-but-present-in-system."""
+    disabled = set()
+    for line in run_adb_shell("pm list packages -d").splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            disabled.add(line[8:].strip())
+
+    active = set()
+    for line in run_adb_shell("pm list packages").splitlines():
+        line = line.strip()
+        if line.startswith("package:"):
+            active.add(line[8:].strip())
+
+    all_u = get_installed_packages()
+    uninstalled_sys = all_u - active
+    return sorted(disabled | uninstalled_sys)
+
+def _print_pkg_list_and_restore(pkgs, title):
+    if not pkgs:
+        print(f"\n  [+] No disabled/uninstalled packages found in {title}.")
+        return
+    print(f"\n  {title}:")
+    for idx, p in enumerate(pkgs, 1):
+        print(f"    [{idx}] {p}")
+    raw = input("\n  Enter number(s) separated by comma (or package name, blank to cancel): ").strip()
+    if not raw:
+        return
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    for tok in tokens:
+        if tok.isdigit():
+            i = int(tok) - 1
+            if 0 <= i < len(pkgs):
+                target = pkgs[i]
+                print(f"  [*] Restoring {target}...", end=" ", flush=True)
+                restore_package(target)
+                print("ENABLED")
+            else:
+                print(f"  [!] Invalid number: {tok}")
+        else:
+            print(f"  [*] Restoring {tok}...", end=" ", flush=True)
+            restore_package(tok)
+            print("DONE")
+
+def step_package_manager():
+    known_otas = [
+        "com.iwedia.updateservice",
+        "com.iwedia.httpupdate",
+        "com.iwedia.pvodupdateservice",
+        "com.iwedia.updatercuotaservice",
+        "com.jio.httpupdate",
+        "com.jio.usbupdate",
+        "com.rjil.jio.stb.commandreceiver",
+    ]
+    known_launchers = [
+        "com.iwedia.ui.rjio.launcher.reliance",
+        "com.jio.media.stblauncher",
+        "com.jio.jiolauncher",
+    ]
+    while True:
+        st_tr69 = "DISABLED" if is_package_disabled("com.jio.tr069client") else ("ACTIVE" if is_package_enabled("com.jio.tr069client") else "N/A")
+        st_store = "DISABLED" if is_package_disabled("com.jio.store") else ("ACTIVE" if is_package_enabled("com.jio.store") else "N/A")
+        st_voice = "DISABLED" if is_package_disabled("com.android.app.jio.voiceassist") else ("ACTIVE" if is_package_enabled("com.android.app.jio.voiceassist") else "N/A")
+
+        print("\n" + "=" * 65)
+        print("  PACKAGE MANAGER & INDIVIDUAL RESTORE CENTER")
+        print("=" * 65)
+        print("  [1] Freeze / Disable ALL Bloatware + TR-069 + JioStore (Anti-11.4.5 Lock)")
+        print("  [2] Restore ALL Stock Packages (Full Unfreeze)")
+        print(f"  [3] Toggle / Restore JioStore (com.jio.store)            [{st_store}]")
+        print(f"  [4] Toggle / Restore TR-069 Client (com.jio.tr069client) [{st_tr69}]")
+        print(f"  [5] Toggle / Restore Voice Assistant (voiceassist)       [{st_voice}]")
+        print("  [6] Restore ANY Disabled / Uninstalled Package Individually (Picker)")
+        print("  [7] Restore OTA Updater or Stock Launcher Individually")
+        print("  [8] Scan & Show Status of all Jio/Iwedia packages")
+        print("  [9] On-Device Shizuku + Hail/Canta TV Management Guide (No PC needed)")
+        print("  [0] Return to Main Menu")
+
+        sub = input("\nEnter choice [0-9, default: 0]: ").strip()
+        if not sub or sub == "0":
             break
 
         if sub == "1":
-            print("\n  [*] Freezing all bloatware packages...")
+            print("\n  [*] Freezing all bloatware, TR-069, and JioStore...")
+            installed = get_installed_packages()
             for pkg in SAFE_DEBLOAT_PACKAGES:
-                run_adb_shell(f"pm disable-user --user 0 {pkg}")
-            print("  [+] All bloatware packages disabled successfully!")
+                if pkg in installed:
+                    disable_package(pkg)
+            run_adb_shell("settings put global ota_disable_automatic_update 1")
+            print("  [+] All bloatware, TR-069, and JioStore disabled successfully!")
         elif sub == "2":
-            print("\n  [*] Unfreezing all stock packages...")
-            for pkg in SAFE_DEBLOAT_PACKAGES:
-                run_adb_shell(f"pm enable {pkg}")
-            run_adb_shell("pm enable com.jio.store")
-            run_adb_shell("pm enable com.jio.tr069client")
-            run_adb_shell("pm enable com.android.app.jio.voiceassist")
+            print("\n  [*] Unfreezing/restoring all stock packages...")
+            for pkg in SAFE_DEBLOAT_PACKAGES + ["com.android.app.jio.voiceassist"]:
+                restore_package(pkg)
             print("  [+] All stock packages re-enabled successfully!")
         elif sub == "3":
             pkg = "com.jio.store"
-            if is_package_disabled(pkg):
-                print(f"  [*] Enabling {pkg}...")
-                run_adb_shell(f"pm enable {pkg}")
+            if is_package_disabled(pkg) or not is_package_enabled(pkg):
+                print(f"  [*] Restoring {pkg}...")
+                restore_package(pkg)
                 print(f"  [+] {pkg} is now ENABLED.")
             else:
                 print(f"  [*] Freezing {pkg}...")
-                run_adb_shell(f"pm disable-user --user 0 {pkg}")
-                run_adb_shell(f"am force-stop {pkg}")
+                disable_package(pkg)
                 print(f"  [+] {pkg} is now DISABLED (Frozen).")
         elif sub == "4":
             pkg = "com.jio.tr069client"
-            if is_package_disabled(pkg):
-                print(f"  [*] Enabling {pkg}...")
-                run_adb_shell(f"pm enable {pkg}")
-                print(f"  [+] {pkg} is now ENABLED.")
-            else:
-                print("\n  [!] CRITICAL WARNING FOR JHS BOXES (JHSC200 / JHSD200):")
-                print("      com.jio.tr069client sets 'service.adb.tcp.port=5555' at boot.")
-                print("      Disabling it may cause ADB network access to drop after reboot!")
-                confirm = input("      Are you sure you want to disable com.jio.tr069client? [y/N]: ").strip().lower()
+            if is_package_disabled(pkg) or not is_package_enabled(pkg):
+                print("\n  [!] WARNING: Re-enabling TR-069 allows Jio ACS check-ins & possible forced 11.4.5 OTA!")
+                confirm = input("      Restore com.jio.tr069client anyway? [y/N]: ").strip().lower()
                 if confirm == "y":
-                    run_adb_shell(f"pm disable-user --user 0 {pkg}")
-                    run_adb_shell(f"am force-stop {pkg}")
-                    print(f"  [+] {pkg} is now DISABLED.")
+                    restore_package(pkg)
+                    if is_package_installed("insight.tr069.client"):
+                        restore_package("insight.tr069.client")
+                    print(f"  [+] {pkg} is now ENABLED.")
                 else:
-                    print("  [*] Cancelled. Keeping com.jio.tr069client enabled.")
+                    print("  [*] Cancelled.")
+            else:
+                print(f"  [*] Freezing {pkg} (blocks forced 11.4.5 OTA pushes)...")
+                disable_package(pkg)
+                if is_package_installed("insight.tr069.client"):
+                    disable_package("insight.tr069.client")
+                print(f"  [+] {pkg} is now DISABLED.")
         elif sub == "5":
             pkg = "com.android.app.jio.voiceassist"
-            if is_package_disabled(pkg):
-                print(f"  [*] Enabling {pkg}...")
-                run_adb_shell(f"pm enable {pkg}")
+            if is_package_disabled(pkg) or not is_package_enabled(pkg):
+                print(f"  [*] Restoring {pkg}...")
+                restore_package(pkg)
                 print(f"  [+] {pkg} is now ENABLED.")
             else:
                 print(f"  [*] Disabling {pkg}...")
-                run_adb_shell(f"pm disable-user --user 0 {pkg}")
-                run_adb_shell(f"am force-stop {pkg}")
+                disable_package(pkg)
                 print(f"  [+] {pkg} is now DISABLED.")
         elif sub == "6":
+            candidates = get_disabled_or_uninstalled_packages()
+            _print_pkg_list_and_restore(candidates, "Disabled / Uninstalled Packages on STB")
+        elif sub == "7":
+            _print_pkg_list_and_restore(known_otas + known_launchers, "OTA Updaters & Stock Launchers")
+        elif sub == "8":
             print("\n  [*] Querying package status on STB...")
             packages_to_check = SAFE_DEBLOAT_PACKAGES + [
-                "com.jio.store",
-                "com.jio.tr069client",
                 "com.android.app.jio.voiceassist",
                 "com.media.jio.sso.stb",
-                "com.iwedia.ui.rjio.launcher.reliance"
+                "com.iwedia.ui.rjio.launcher.reliance",
+                "com.jio.media.stblauncher",
             ]
+            # Deduplicate while preserving order
+            seen_chk = set()
+            unique_chk = [p for p in packages_to_check if not (p in seen_chk or seen_chk.add(p))]
             print(f"\n  {'PACKAGE NAME':<42} {'STATUS'}")
             print("  " + "-" * 57)
-            for pkg in packages_to_check:
+            for pkg in unique_chk:
                 if is_package_disabled(pkg):
                     status = "[DISABLED / FROZEN]"
                 elif is_package_enabled(pkg):
                     status = "[ENABLED / ACTIVE]"
                 elif is_package_installed(pkg):
-                    status = "[INSTALLED]"
+                    status = "[UNINSTALLED FOR USER 0]"
                 else:
-                    status = "[NOT PRESENT / UNINSTALLED]"
+                    status = "[NOT PRESENT]"
                 print(f"  {pkg:<42} {status}")
             input("\n  Press Enter to continue...")
-        elif sub == "7":
+        elif sub == "9":
             print("\n  " + "=" * 60)
             print("  SHIZUKU / SHEVERY ON-DEVICE PACKAGE MANAGEMENT GUIDE")
             print("  " + "=" * 60)
@@ -674,7 +907,7 @@ def step_package_manager():
             print("     - In Hail settings, choose Working Mode: 'Shizuku'.")
             print("  3. Create App Tags / 1-Click Freezing on TV:")
             print("     - Add 'com.jio.store' to Hail.")
-            print("     - Freeze JioStore when not in use to block bloat.")
+            print("     - Freeze JioStore when not in use to block forced updates/bloat.")
             print("     - Unfreeze JioStore with 1 remote click when you need to install an app")
             print("       or refresh your weekly JioFiber OTT subscriptions!")
             print("  " + "=" * 60)
@@ -797,12 +1030,73 @@ def step_revert_stock():
 
     print("  [*] Re-enabling Jio services...")
     for pkg in SAFE_DEBLOAT_PACKAGES:
-        run_adb_shell(f"pm unsuspend --user 0 {pkg}")
-        run_adb_shell(f"pm enable {pkg}")
+        restore_package(pkg)
 
     run_adb_shell("cmd uimode night no")
     run_adb_shell("settings put secure ui_night_mode 1")
     print("[+] Device restored to stock Jio configuration.")
+
+def _normalize_dot_host(raw):
+    host = raw.strip()
+    for prefix in ("tls://", "https://", "http://"):
+        if host.lower().startswith(prefix):
+            host = host[len(prefix):]
+    return host.split("/", 1)[0].strip()
+
+def step_private_dns_menu():
+    """Configure Android system-wide Private DNS (DoT) for extra ACS/adblock/telemetry containment."""
+    presets = {
+        "1": "dns.adguard-dns.com",
+        "2": "p2.freedns.controld.com",
+        "3": "adblock.dns.mullvad.net",
+        "5": "one.one.one.one",
+        "6": "dns.google",
+    }
+    while True:
+        cur_mode = run_adb_shell("settings get global private_dns_mode") or "off/default"
+        cur_spec = run_adb_shell("settings get global private_dns_specifier") or "-"
+        print("\n" + "=" * 65)
+        print("  PRIVATE DNS (DNS-over-TLS) ADBLOCK & HARDENING MENU")
+        print("=" * 65)
+        print(f"  Current Mode: {cur_mode} | Host: {cur_spec}")
+        print("  [1] AdGuard DNS (Blocks ads & trackers: dns.adguard-dns.com)")
+        print("  [2] ControlD Free AdBlock (p2.freedns.controld.com - uBlock/Hagezi)")
+        print("  [3] Mullvad AdBlock DNS (adblock.dns.mullvad.net)")
+        print("  [4] NextDNS Custom Profile (<profile-id>.dns.nextdns.io)")
+        print("      Tip: Add acs.oss.jio.com, jiodeviceheartbeat-v4.jio.com, jiodeviceheartbeat-v6.jio.com")
+        print("  [5] Cloudflare Security DNS (one.one.one.one)")
+        print("  [6] Google DNS (dns.google)")
+        print("  [7] Custom Private DNS Hostname (DoT: ControlD custom ID / AdGuard Home / uBlock lists)")
+        print("  [8] Turn Private DNS OFF (Use Router / Local Lab DNS)")
+        print("  [0] Return to Main Menu")
+
+        sub = input("\nEnter choice [0-8, default: 0]: ").strip()
+        if not sub or sub == "0":
+            break
+        if sub in presets:
+            host = presets[sub]
+        elif sub == "4":
+            pid = _normalize_dot_host(input("  Enter your NextDNS profile ID (e.g. a1b2c3): "))
+            if not pid:
+                print("  [!] Profile ID cannot be blank.")
+                continue
+            host = pid if "." in pid else f"{pid}.dns.nextdns.io"
+        elif sub == "7":
+            host = _normalize_dot_host(input("  Enter custom DoT hostname (e.g. x-ublock.dns.controld.com or my.dot.host): "))
+            if not host or "." not in host or " " in host:
+                print("  [!] Android Private DNS requires a valid DoT hostname (no IP addresses or spaces).")
+                continue
+        elif sub == "8":
+            run_adb_shell("settings put global private_dns_mode off")
+            print("  [+] Private DNS turned OFF.")
+            continue
+        else:
+            print("  [!] Invalid selection.")
+            continue
+
+        run_adb_shell("settings put global private_dns_mode hostname")
+        run_adb_shell(f"settings put global private_dns_specifier {host}")
+        print(f"  [+] Private DNS set to '{host}'. Reboot STB to flush in-memory resolvedIpCache.")
 
 def main():
     print("=" * 65)
@@ -831,12 +1125,14 @@ def main():
     print("  3) Install Bundled Utility APKs Only")
     print("  4) Configure Launcher & Remote Hotkeys Only")
     print("  5) Manage JioStore & Non-GMS Apps (Fix Zee5/SonyLIV crashes)")
-    print("  6) Package Manager & Toggle Center (Enable/Disable for All or Individual)")
+    print("  6) Package Manager & Individual Restore Center (Restore TR-069 / JioStore / Any App)")
     print("  7) Voice Recognition & Remote Diagnostic / Repair Tool")
     print("  8) Revert / Restore Stock Jio Launcher & Services")
-    print("  9) Exit")
+    print("  9) Private DNS (DoT) Settings (AdGuard / ControlD / NextDNS / Custom / Off)")
+    print(" 10) Grant Install & Runtime Permissions (Required Apps / Custom Package)")
+    print("  0) Exit")
 
-    choice = input("\nEnter choice [1-9, default: 1]: ").strip()
+    choice = input("\nEnter choice [0-10, default: 1]: ").strip()
     if not choice:
         choice = "1"
 
@@ -870,6 +1166,10 @@ def main():
     elif choice == "8":
         step_revert_stock()
     elif choice == "9":
+        step_private_dns_menu()
+    elif choice == "10":
+        step_grant_permissions_menu()
+    elif choice == "0":
         print("Exiting.")
         sys.exit(0)
     else:

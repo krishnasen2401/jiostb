@@ -55,11 +55,33 @@ class SoapDialect:
         self.root = root
 
 def detect_dialect(body_str):
-    env = "soap-env" if "<soap-env:Envelope" in body_str else ("soap" if "<soap:Envelope" in body_str else "SOAP-ENV")
-    enc = "soap-enc" if "xmlns:soap-enc=" in body_str else "SOAP-ENC"
-    cwmp_ns = "urn:dslforum-org:cwmp-1-2" if "urn:dslforum-org:cwmp-1-2" in body_str else "urn:dslforum-org:cwmp-1-0"
+    if "<soap-env:Envelope" in body_str:
+        env = "soap-env"
+    elif "<soapenv:Envelope" in body_str:
+        env = "soapenv"
+    elif "<soap:Envelope" in body_str:
+        env = "soap"
+    elif "<s:Envelope" in body_str:
+        env = "s"
+    else:
+        env = "SOAP-ENV"
+    enc = "soap-enc" if "xmlns:soap-enc=" in body_str else ("soapenc" if "xmlns:soapenc=" in body_str else "SOAP-ENC")
+    if "urn:dslforum-org:cwmp-1-2" in body_str:
+        cwmp_ns = "urn:dslforum-org:cwmp-1-2"
+    elif "urn:dslforum-org:cwmp-1-1" in body_str:
+        cwmp_ns = "urn:dslforum-org:cwmp-1-1"
+    else:
+        cwmp_ns = "urn:dslforum-org:cwmp-1-0"
     root = "InternetGatewayDevice" if "InternetGatewayDevice." in body_str else "Device"
     return SoapDialect(env, enc, cwmp_ns, root)
+
+def extract_cwmp_id(body_str):
+    m = re.search(r'<(?:[A-Za-z0-9_-]+:)?ID[^>]*>([^<]+)</(?:[A-Za-z0-9_-]+:)?ID>', body_str)
+    if m:
+        val = m.group(1).strip()
+        if val:
+            return val
+    return "0"
 
 def inform_response_xml(d, req_id):
     return (
@@ -217,9 +239,24 @@ tuABhXzyODVQ6JdLhzO3+6Jb
 import argparse
 _parser = argparse.ArgumentParser(add_help=False)
 _parser.add_argument("--cert", type=str, default=None)
-_parser.add_argument("--model", type=str, default="auto", choices=["auto", "universal", "jms", "jhs", "legacy", "rilrootca"])
+_parser.add_argument("--model", type=str, default="auto", choices=["auto", "universal", "jms", "jhs", "legacy", "rilrootca", "emudhra"])
+_parser.add_argument("--lock-cert", action="store_true", default=False, help="Pin selected certificate without auto-switching on TLS alert")
+_parser.add_argument("--relay", action="store_true", default=False, help="Enable online upstream relay to Real Jio ACS (49.40.134.113:8443)")
+_parser.add_argument("--challenge-401", action="store_true", default=False, help="Relay real 401 Digest challenge when online relay is active")
+_parser.add_argument("--no-401", action="store_true", default=False, help="Force Zero-401 direct 200 OK even when --relay is active")
+_parser.add_argument("--clu-probe", action="store_true", default=False, help="Queue CommandLine on-boot root probe (Debugging.CommandLine)")
 _parser.add_argument("--listen-443", action="store_true", default=False, help="Listen on port 443 (disabled by default to eliminate Android SSL noise)")
+_parser.add_argument("--ferrostb", action="store_true", default=False, help="Enable FerroSTB parity mode (strict GenieACS headers, single session cookie, sequential RPC IDs)")
+_parser.add_argument("--local-401", action="store_true", default=False, help="Issue offline HTTP Digest 401 challenge (CPEDigestLogin) before InformResponse")
+_parser.add_argument("--header-style", type=str, default="genieacs", choices=["genieacs", "undertow"], help="Standalone CWMP HTTP response header style")
+_parser.add_argument("--upstream-host", type=str, default=None, help="Override Real Jio ACS IP/host for --relay (e.g. TCP tunnel host)")
+_parser.add_argument("--upstream-port", type=int, default=None, help="Override Real Jio ACS port for --relay")
+_parser.add_argument("--proxy", type=str, default=None, help="HTTP CONNECT proxy for --relay (e.g. http://127.0.0.1:8888 or host:port)")
 _cli_args, _ = _parser.parse_known_args()
+
+FERROSTB_MODE = bool(_cli_args.ferrostb or os.environ.get("FERROSTB_MODE", "").lower() in ("1", "true", "yes"))
+LOCAL_401 = bool(_cli_args.local_401 or os.environ.get("LOCAL_401", "").lower() in ("1", "true", "yes"))
+HEADER_STYLE = "genieacs" if FERROSTB_MODE else _cli_args.header_style
 
 _model_env = os.environ.get("STB_MODEL", "auto").lower()
 TARGET_MODEL = _cli_args.model if _cli_args.model != "auto" else _model_env
@@ -227,13 +264,19 @@ TARGET_MODEL = _cli_args.model if _cli_args.model != "auto" else _model_env
 FORGED_CERT_PATH = os.path.join(BASE_DIR, "forged_chain.pem")
 ACS_CERT_PATH = os.path.join(BASE_DIR, "acs_chain.pem")
 CUSTOM_CERT_PATH = os.path.abspath(_cli_args.cert) if (_cli_args.cert and os.path.exists(_cli_args.cert)) else None
+LOCK_CERT = bool(
+    CUSTOM_CERT_PATH
+    or _cli_args.lock_cert
+    or os.environ.get("LOCK_CERT", "").lower() in ("1", "true", "yes")
+    or TARGET_MODEL in ("rilrootca", "emudhra")
+)
 
 if CUSTOM_CERT_PATH:
     CERT_FILE = CUSTOM_CERT_PATH
-elif TARGET_MODEL in ("legacy", "rilrootca") and os.path.exists(ACS_CERT_PATH):
+elif TARGET_MODEL in ("jms", "legacy", "rilrootca") and os.path.exists(ACS_CERT_PATH):
     CERT_FILE = ACS_CERT_PATH
 else:
-    # Universal Default: forged_chain.pem (eMudhra + Comodo AAA CA, trusted by all Android TV builds)
+    # Default: forged_chain.pem (eMudhra + Comodo AAA CA for JHS / universal auto-switch)
     CERT_FILE = FORGED_CERT_PATH if os.path.exists(FORGED_CERT_PATH) else ACS_CERT_PATH
 
 # TR-069 standard CWMP ports.
@@ -251,10 +294,11 @@ PACKET_LOG_FILE = os.path.join(BASE_DIR, "mock_acs_packets.log")
 REALM = "CPEDigestLogin"
 OPAQUE = "145074cc9f9b8670f412d297d1d11274"  # MD5("CPEDigestLogin")
 
-# Real Jio ACS Upstream Details (for Relay Mode)
+# Real Jio ACS Upstream Details (for Relay Mode; overridable for TCP tunnels/proxies)
 REAL_ACS_HOST = "acs.oss.jio.com"
-REAL_ACS_PORT = 8443
-REAL_ACS_IP = "49.40.134.113"
+REAL_ACS_PORT = int(_cli_args.upstream_port or os.environ.get("REAL_ACS_PORT", "8443") or 8443)
+REAL_ACS_IP = (_cli_args.upstream_host or os.environ.get("REAL_ACS_IP", "49.40.134.113")).strip()
+UPSTREAM_PROXY = (_cli_args.proxy or os.environ.get("UPSTREAM_PROXY", "")).strip()
 
 UPSTREAM_ONLINE = False
 upstream_ctx = ssl._create_unverified_context()
@@ -324,25 +368,46 @@ def log_packet(direction, cid, line, headers, body=None, note=""):
         except Exception:
             pass
 
+def _parse_proxy_host_port(proxy_url):
+    if not proxy_url:
+        return None
+    val = proxy_url.strip()
+    if "://" in val:
+        val = val.split("://", 1)[1]
+    val = val.split("/", 1)[0]
+    if "@" in val:
+        val = val.rsplit("@", 1)[1]
+    if ":" in val:
+        host, port_str = val.rsplit(":", 1)
+        return host.strip(), int(port_str.strip())
+    return val.strip(), 8080
+
 def test_upstream_connectivity(timeout=2.0):
-    """Test if Real Jio ACS is reachable over the active network connection."""
+    """Test if Real Jio ACS (or configured tunnel/proxy) is reachable."""
     try:
+        proxy_hp = _parse_proxy_host_port(UPSTREAM_PROXY)
+        target_hp = proxy_hp if proxy_hp else (REAL_ACS_IP, REAL_ACS_PORT)
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.settimeout(timeout)
-        s.connect((REAL_ACS_IP, REAL_ACS_PORT))
+        s.connect(target_hp)
         s.close()
         return True
     except Exception:
         return False
 
 def forward_to_real_acs(method, path, headers, body, timeout=4.0):
-    """Forward an HTTP request to the Real Jio ACS server."""
+    """Forward an HTTP request to the Real Jio ACS server (direct, TCP tunnel, or HTTP CONNECT proxy)."""
     forward_headers = {k: v for k, v in headers.items() if k not in ("host", "connection", "content-length")}
     forward_headers["host"] = REAL_ACS_HOST
     forward_headers["content-length"] = str(len(body))
     forward_headers["connection"] = "keep-alive"
     
-    conn = http.client.HTTPSConnection(REAL_ACS_IP, REAL_ACS_PORT, context=upstream_ctx, timeout=timeout)
+    proxy_hp = _parse_proxy_host_port(UPSTREAM_PROXY)
+    if proxy_hp:
+        conn = http.client.HTTPSConnection(proxy_hp[0], proxy_hp[1], context=upstream_ctx, timeout=timeout)
+        conn.set_tunnel(REAL_ACS_IP, REAL_ACS_PORT)
+    else:
+        conn = http.client.HTTPSConnection(REAL_ACS_IP, REAL_ACS_PORT, context=upstream_ctx, timeout=timeout)
     conn.request(method, path, body=body, headers=forward_headers)
     resp = conn.getresponse()
     resp_body = resp.read()
@@ -374,6 +439,8 @@ ctx_acs = create_ssl_context(ACS_CERT_PATH)
 ctx_custom = create_ssl_context(CUSTOM_CERT_PATH)
 
 CLIENT_CERT_MAP = {}
+FAILED_CERTS_BY_IP = {}
+PATCHED_WARNED_IPS = set()
 CLIENT_CERT_LOCK = threading.Lock()
 
 def get_client_context(client_ip):
@@ -382,21 +449,33 @@ def get_client_context(client_ip):
             return CLIENT_CERT_MAP[client_ip]
         if ctx_custom:
             return ctx_custom
-        if TARGET_MODEL in ("legacy", "rilrootca") and ctx_acs:
+        if TARGET_MODEL in ("jms", "legacy", "rilrootca") and ctx_acs:
             return ctx_acs
         return ctx_forged if ctx_forged else ctx_acs
 
 def switch_client_context(client_ip, failed_ctx):
-    if ctx_custom:
-        return None
     with CLIENT_CERT_LOCK:
-        if failed_ctx == ctx_forged and ctx_acs:
+        failed_name = get_cert_name(failed_ctx)
+        failed_set = FAILED_CERTS_BY_IP.setdefault(client_ip, set())
+        failed_set.add(failed_name)
+        if LOCK_CERT:
+            return None
+        if failed_ctx == ctx_forged and ctx_acs and "RILROOTCA" not in failed_set:
             CLIENT_CERT_MAP[client_ip] = ctx_acs
             return "RILROOTCA (acs_chain.pem)"
-        elif failed_ctx == ctx_acs and ctx_forged:
+        elif failed_ctx == ctx_acs and ctx_forged and "eMudhra" not in failed_set:
             CLIENT_CERT_MAP[client_ip] = ctx_forged
             return "eMudhra (forged_chain.pem)"
         return None
+
+def is_both_certs_rejected(client_ip):
+    with CLIENT_CERT_LOCK:
+        failed_set = FAILED_CERTS_BY_IP.get(client_ip, set())
+        both = ("eMudhra" in failed_set and "RILROOTCA" in failed_set)
+        if both and client_ip not in PATCHED_WARNED_IPS:
+            PATCHED_WARNED_IPS.add(client_ip)
+            return True
+        return False
 
 def get_cert_name(ctx_obj):
     if ctx_obj == ctx_forged: return "eMudhra"
@@ -404,7 +483,7 @@ def get_cert_name(ctx_obj):
     return "Custom"
 
 # Default ctx reference for backwards compatibility
-ctx = ctx_custom if ctx_custom else (ctx_acs if TARGET_MODEL in ("legacy", "rilrootca") and ctx_acs else (ctx_forged if ctx_forged else ctx_acs))
+ctx = ctx_custom if ctx_custom else (ctx_acs if TARGET_MODEL in ("jms", "legacy", "rilrootca") and ctx_acs else (ctx_forged if ctx_forged else ctx_acs))
 
 def parse_cookie(headers):
     cookie_header = headers.get("cookie", "")
@@ -503,6 +582,54 @@ def parse_parameter_names(xml_str):
             params.append((name, writable))
     return params
 
+def build_cwmp_http_response(status_line, body_bytes=b"", session_cookie=None, keep_alive=True):
+    """Build CWMP HTTP response matching FerroSTB/GenieACS (default) or Undertow header style."""
+    date_hdr = get_http_date()
+    lines = [status_line]
+    hdr_dict = {}
+
+    if HEADER_STYLE == "genieacs":
+        srv = "GenieACS/1.2.9" if FERROSTB_MODE else "GenieACS/1.2.13"
+        lines.append(f"Server: {srv}")
+        lines.append(f"SOAPServer: {srv}")
+        hdr_dict["Server"] = srv
+        hdr_dict["SOAPServer"] = srv
+        lines.append(f"Date: {date_hdr}")
+        hdr_dict["Date"] = date_hdr
+        if body_bytes:
+            lines.append('Content-Type: text/xml; charset="utf-8"')
+            hdr_dict["Content-Type"] = 'text/xml; charset="utf-8"'
+        if session_cookie:
+            lines.append(f"Set-Cookie: session={session_cookie}; Path=/")
+            hdr_dict["Set-Cookie"] = f"session={session_cookie}; Path=/"
+    else:
+        lines.append("Server: nginx/1.30.1")
+        hdr_dict["Server"] = "nginx/1.30.1"
+        lines.append(f"Date: {date_hdr}")
+        hdr_dict["Date"] = date_hdr
+        if body_bytes:
+            lines.append("Content-Type: text/xml; charset=utf-8")
+            hdr_dict["Content-Type"] = "text/xml; charset=utf-8"
+        lines.append("X-Powered-By: Undertow/3")
+        hdr_dict["X-Powered-By"] = "Undertow/3"
+        if session_cookie:
+            jsession = f"{session_cookie}.nvmbdprv126605"
+            lines.append(f"Set-Cookie: JSESSIONID={jsession}; path=/")
+            lines.append(f"Set-Cookie: session={session_cookie}; path=/")
+            hdr_dict["Set-Cookie"] = f"JSESSIONID={jsession}; path=/, session={session_cookie}; path=/"
+
+    lines.append(f"Content-Length: {len(body_bytes)}")
+    hdr_dict["Content-Length"] = str(len(body_bytes))
+    conn_val = "keep-alive" if keep_alive else "close"
+    lines.append(f"Connection: {conn_val}")
+    hdr_dict["Connection"] = conn_val
+
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("latin1") + body_bytes
+    return raw, hdr_dict
+
+def is_cwmp_inform(body_str):
+    return ("cwmp:Inform" in body_str) or (":Inform>" in body_str) or ("<Inform>" in body_str) or ("<Inform " in body_str)
+
 def init_task_queue(dialect=None):
     d = dialect if dialect else SoapDialect()
     root = d.root
@@ -514,12 +641,17 @@ def init_task_queue(dialect=None):
         "next_level": True,
         "desc": f"Discover vendor roots ({root}.)"
     })
-    q.append({
-        "type": "get_names",
-        "path": f"{root}.JSTB.",
-        "next_level": False,
-        "desc": f"Discover JSTB branch ({root}.JSTB.)"
-    })
+    if TARGET_MODEL in ("jhs", "emudhra"):
+        branches = ("JioSTB", "JSTB")
+    else:
+        branches = ("JSTB", "JioSTB")
+    for br in branches:
+        q.append({
+            "type": "get_names",
+            "path": f"{root}.{br}.",
+            "next_level": False,
+            "desc": f"Discover {br} branch ({root}.{br}.)"
+        })
     
     # 2. Immediate candidates for both JSTB and JioSTB trees
     candidates = [
@@ -542,11 +674,26 @@ def init_task_queue(dialect=None):
         (f"{root}.JioSTB.FOTA.Disable", "xsd:boolean", "true", False),
         (f"{root}.JioSTB.FOTA.Disable", "xsd:string", "true", False),
 
+        # FOTA Downgrade Enable (Always enabled by default for FOTA/recovery downgrade flexibility)
+        (f"{root}.JioSTB.FOTA.DowngradeEnable", "xsd:boolean", "true", False),
+        (f"{root}.JioSTB.FOTA.DowngradeEnable", "xsd:string", "true", False),
+        (f"{root}.JioSTB.FOTA.DowngradeValidityDate", "xsd:dateTime", "2037-12-31T23:59:59.000Z", False),
+        (f"{root}.JSTB.FOTA.DowngradeEnable", "xsd:boolean", "true", False),
+        (f"{root}.JSTB.FOTA.DowngradeEnable", "xsd:string", "true", False),
+        (f"{root}.JSTB.FOTA.DowngradeValidityDate", "xsd:dateTime", "2037-12-31T23:59:59.000Z", False),
+
         # NTP Time Sync Repair (queued after ADB unlock so unsupported trees cannot block ADB)
         (f"{root}.Time.Enable", "xsd:boolean", "true", False),
         (f"{root}.Time.NTPServer1", "xsd:string", "time.google.com", False),
         (f"{root}.Time.NTPServer2", "xsd:string", "in.pool.ntp.org", False),
     ]
+    if _cli_args.clu_probe:
+        candidates.extend([
+            (f"{root}.JioSTB.Debugging.CommandLine.Enable", "xsd:unsignedInt", "1", False),
+            (f"{root}.JioSTB.Debugging.CommandLine.OnBootExecuteCmd", "xsd:string", "id", False),
+            (f"{root}.JioSTB.Debugging.CommandLine.ValidityDate", "xsd:dateTime", "2037-12-31T23:59:59.000Z", False),
+            (f"{root}.JioSTB.Debugging.CommandLine.SaveToFile", "xsd:unsignedInt", "1", False),
+        ])
     for name, ptype, val, is_adb in candidates:
         q.append({
             "type": "set_param",
@@ -588,20 +735,12 @@ def start_parallel_adb_poller(target_ip):
 def send_next_task(s, cid, sess, dialect=None):
     d = dialect if dialect else sess.get("dialect", SoapDialect())
     if not sess["tasks"]:
-        date_hdr = get_http_date()
-        resp_headers = {
-            "Server": "nginx/1.30.1",
-            "Date": date_hdr,
-            "Content-Length": "0",
-            "Connection": "keep-alive"
-        }
-        s.sendall(
-            b"HTTP/1.1 204 No Content\r\n"
-            b"Server: nginx/1.30.1\r\n"
-            b"Date: " + date_hdr.encode() + b"\r\n"
-            b"Content-Length: 0\r\n"
-            b"Connection: keep-alive\r\n\r\n"
+        http_resp, resp_headers = build_cwmp_http_response(
+            "HTTP/1.1 204 No Content",
+            b"",
+            keep_alive=(not FERROSTB_MODE),
         )
+        s.sendall(http_resp)
         status_msg = "SUCCESS - ADB UNLOCKED!" if sess.get("adb_unlocked") else "FINISHED (ADB status uncertain)"
         log(f"{cid} <<< 204 session closed. Final Status: {status_msg}")
         if sess.get("adb_unlocked"):
@@ -632,7 +771,11 @@ def send_next_task(s, cid, sess, dialect=None):
     
     task = sess["tasks"].pop(0)
     sess["current"] = task
-    cmd_id = str(uuid.uuid4().int % 100000)
+    if FERROSTB_MODE:
+        sess["rpc_counter"] = sess.get("rpc_counter", 0) + 1
+        cmd_id = str(sess["rpc_counter"])
+    else:
+        cmd_id = str(uuid.uuid4().int % 100000)
     
     if task.get("type") == "get_names":
         soap_str = get_param_names_xml(d, cmd_id, task["path"], task["next_level"])
@@ -642,27 +785,76 @@ def send_next_task(s, cid, sess, dialect=None):
         soap_str = make_set_params_xml(task.get("params", []), cmd_id, d)
         
     resp_xml = soap_str.encode("utf-8")
-    date_hdr = get_http_date()
-    resp_headers = {
-        "Server": "nginx/1.30.1",
-        "Date": date_hdr,
-        "Content-Type": "text/xml; charset=utf-8",
-        "Content-Length": str(len(resp_xml)),
-        "X-Powered-By": "Undertow/3",
-        "Connection": "keep-alive"
-    }
-    http_resp = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Server: nginx/1.30.1\r\n"
-        b"Date: " + date_hdr.encode() + b"\r\n"
-        b"Content-Type: text/xml; charset=utf-8\r\n"
-        b"Content-Length: " + str(len(resp_xml)).encode() + b"\r\n"
-        b"X-Powered-By: Undertow/3\r\n"
-        b"Connection: keep-alive\r\n\r\n" + resp_xml
-    )
+    http_resp, resp_headers = build_cwmp_http_response("HTTP/1.1 200 OK", resp_xml, keep_alive=True)
     s.sendall(http_resp)
     log(f"{cid} <<< RPC [{task['desc']}] id={cmd_id}")
     log_packet("OUTGOING", cid, "HTTP/1.1 200 OK", resp_headers, resp_xml, note=f"CWMP RPC [{task['desc']}]")
+
+def extract_tls_sni(buf):
+    """Extract SNI hostname from a raw TLS ClientHello packet without consuming the stream."""
+    try:
+        if len(buf) < 43 or buf[0] != 0x16 or buf[5] != 0x01:
+            return None
+        pos = 9 + 2 + 32
+        sid_len = buf[pos]
+        pos += 1 + sid_len
+        if pos + 2 > len(buf):
+            return None
+        cs_len = int.from_bytes(buf[pos:pos + 2], "big")
+        pos += 2 + cs_len
+        if pos + 1 > len(buf):
+            return None
+        cm_len = buf[pos]
+        pos += 1 + cm_len
+        if pos + 2 > len(buf):
+            return None
+        ext_total = int.from_bytes(buf[pos:pos + 2], "big")
+        pos += 2
+        ext_end = min(pos + ext_total, len(buf))
+        while pos + 4 <= ext_end:
+            ext_type = int.from_bytes(buf[pos:pos + 2], "big")
+            ext_len = int.from_bytes(buf[pos + 2:pos + 4], "big")
+            pos += 4
+            next_pos = pos + ext_len
+            if next_pos > ext_end:
+                break
+            if ext_type == 0x0000 and ext_len >= 5:
+                sni_pos = pos + 2
+                while sni_pos + 3 <= next_pos:
+                    name_type = buf[sni_pos]
+                    name_len = int.from_bytes(buf[sni_pos + 1:sni_pos + 3], "big")
+                    sni_pos += 3
+                    if sni_pos + name_len > next_pos:
+                        break
+                    if name_type == 0x00:
+                        return buf[sni_pos:sni_pos + name_len].decode("utf-8", errors="replace")
+                    sni_pos += name_len
+            pos = next_pos
+    except Exception:
+        pass
+    return None
+
+def peek_tls_sni(conn):
+    """Non-destructive MSG_PEEK on first bytes of incoming TCP socket to identify TLS SNI."""
+    old_to = None
+    try:
+        old_to = conn.gettimeout()
+        conn.settimeout(0.4)
+        hello = conn.recv(2048, socket.MSG_PEEK)
+        if len(hello) >= 5 and hello[0] == 0x16:
+            return extract_tls_sni(hello) or "no-sni"
+        if len(hello) >= 4:
+            return "non-tls"
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.settimeout(old_to)
+        except Exception:
+            pass
+    return "unknown"
+
+_PORT443_SNIS_LOGGED = set()
 
 def handle(conn, addr):
     try:
@@ -672,33 +864,36 @@ def handle(conn, addr):
     is_tr069_port = srv_port in (8443, 9443, 7443, 7547)
     cid = f"{addr[0]}:{addr[1]} [:{srv_port}]"
     log(f"TCP connect from {cid}", to_stdout=is_tr069_port)
+    sni_label = peek_tls_sni(conn)
     client_ctx = get_client_context(addr[0])
     try:
         s = client_ctx.wrap_socket(conn, server_side=True)
         active_name = get_cert_name(client_ctx)
-        log(f"TLS ok {cid} [{active_name}]", to_stdout=is_tr069_port)
+        log(f"TLS ok {cid} [{active_name}] [sni={sni_label}]", to_stdout=is_tr069_port)
         if is_tr069_port and addr[0] not in ("127.0.0.1", "::1"):
             start_parallel_adb_poller(addr[0])
     except Exception as e:
         if is_tr069_port:
             err_str = str(e)
-            log(f"TLS fail {cid}: {type(e).__name__}: {err_str}", to_stdout=True)
+            log(f"TLS fail {cid} [sni={sni_label}]: {type(e).__name__}: {err_str}", to_stdout=True)
             if "CERTIFICATE_EXPIRED" in err_str.upper():
                 log(f"{cid} [!] CLOCK/NTP MISMATCH: STB clock is outside cert validity window (e.g. 1970 or pre-May 2025). Ensure UDP 123 NTP is reaching captive_lab/captive_wifi_lab and w32time is stopped.", to_stdout=True)
             if "CERTIFICATE_UNKNOWN" in err_str or "CERTIFICATE_EXPIRED" in err_str.upper() or "SSL" in type(e).__name__:
                 switched_to = switch_client_context(addr[0], client_ctx)
                 if switched_to:
                     log(f"{cid} [!] STB TR-069 rejected active certificate ({get_cert_name(client_ctx)}). Automatically switched to {switched_to} for next connection (retry in ~10s)!", to_stdout=True)
+                elif is_both_certs_rejected(addr[0]):
+                    log(f"{cid} [!] PATCHED FIRMWARE DETECTED (e.g. 11.4.5+ Nov 2026+): STB rejected BOTH eMudhra and RILROOTCA!", to_stdout=True)
                 else:
-                    active_base = os.path.basename(CERT_FILE)
-                    if "forged_chain" in active_base:
-                        log(f"{cid} [!] STB TR-069 rejected eMudhra cert.", to_stdout=True)
-                    else:
-                        log(f"{cid} [!] STB TR-069 rejected RILROOTCA cert.", to_stdout=True)
+                    active_name = get_cert_name(client_ctx)
+                    lock_note = " (manual lock active -- auto-switch disabled)" if LOCK_CERT else ""
+                    log(f"{cid} [!] STB TR-069 rejected {active_name} cert{lock_note}.", to_stdout=True)
         else:
             # 3rd-party Android app (Google services, Jio ads, analytics) probed port 443 with public CAs.
-            # Log quietly to mock_acs.log so user terminal stdout remains clean and readable.
-            log(f"TLS fail {cid}: {type(e).__name__}: {e} (3rd-party app hit port {srv_port} - normal & ignored)", to_stdout=False)
+            # Log quietly once per unique SNI to mock_acs.log so user terminal stdout stays clean.
+            if len(_PORT443_SNIS_LOGGED) < 60 and sni_label not in _PORT443_SNIS_LOGGED:
+                _PORT443_SNIS_LOGGED.add(sni_label)
+                log(f"TLS fail {cid} [sni={sni_label}]: {type(e).__name__}: {e} (port {srv_port} background app traffic)", to_stdout=False)
         try: conn.close()
         except: pass
         return
@@ -776,8 +971,11 @@ def handle(conn, addr):
             # Real Jio ACS only challenges when online relaying.
             # IN OFFLINE STANDALONE MODE: ZERO 401 CHALLENGE!
             # FerroSTB architecture proves 100% reliability with direct 200 OK InformResponse across all models.
-            enable_401 = os.environ.get("ENABLE_401_CHALLENGE", "").lower() in ("1", "true", "yes")
-            if UPSTREAM_ONLINE and enable_401 and not has_auth and ("cwmp:Inform" in body_str or len(body) > 0):
+            enable_401 = (
+                (_cli_args.challenge_401 or os.environ.get("ENABLE_401_CHALLENGE", "").lower() in ("1", "true", "yes") or _cli_args.relay)
+                and not _cli_args.no_401
+            )
+            if UPSTREAM_ONLINE and enable_401 and not has_auth and (is_cwmp_inform(body_str) or len(body) > 0):
                 try:
                     log(f"{cid} [RELAY] Forwarding Inform to Real Jio ACS for genuine 401 challenge...")
                     status, reason, resp_headers_list, resp_body = forward_to_real_acs("POST", path, headers, body)
@@ -796,10 +994,44 @@ def handle(conn, addr):
                 except Exception as e:
                     log(f"{cid} [WARN] Upstream relay failed ({e}), falling back to direct Zero-401 InformResponse")
 
+            # ---- OFFLINE LOCAL DIGEST AUTH CHALLENGE (--local-401) ----
+            if LOCAL_401 and not has_auth and not has_challenged and is_cwmp_inform(body_str):
+                should_challenge = True
+                now_ts = time.time()
+                with CHALLENGED_LOCK:
+                    last_ts = CHALLENGED_IPS.get(addr[0], 0.0)
+                    if (now_ts - last_ts) < 2.0:
+                        should_challenge = False
+                    else:
+                        CHALLENGED_IPS[addr[0]] = now_ts
+                if should_challenge:
+                    nonce = uuid.uuid4().hex
+                    has_challenged = True
+                    date_hdr = get_http_date()
+                    www_auth = f'Digest realm="{REALM}", qop="auth", nonce="{nonce}", opaque="{OPAQUE}"'
+                    challenge_headers = {
+                        "Server": "nginx/1.30.1",
+                        "Date": date_hdr,
+                        "WWW-Authenticate": www_auth,
+                        "Content-Length": "0",
+                        "Connection": "keep-alive",
+                    }
+                    challenge_resp = (
+                        b"HTTP/1.1 401 Unauthorized\r\n"
+                        b"Server: nginx/1.30.1\r\n"
+                        b"Date: " + date_hdr.encode() + b"\r\n"
+                        b"WWW-Authenticate: " + www_auth.encode() + b"\r\n"
+                        b"Content-Length: 0\r\n"
+                        b"Connection: keep-alive\r\n\r\n"
+                    )
+                    s.sendall(challenge_resp)
+                    log(f"{cid} <<< [LOCAL-401] Issued Digest Challenge (realm={REALM})")
+                    log_packet("OUTGOING", cid, "HTTP/1.1 401 Unauthorized", challenge_headers, b"", note="Offline Local 401 Digest Challenge")
+                    continue
+
             # ---- CWMP: INFORM ----
-            if "cwmp:Inform" in body_str:
-                m = re.search(r'<cwmp:ID[^>]*>([^<]+)</cwmp:ID>', body_str)
-                req_id = m.group(1).strip() if m else "0"
+            if is_cwmp_inform(body_str):
+                req_id = extract_cwmp_id(body_str)
                 
                 dev_meta = extract_device_info(body_str)
                 dev_desc = " ".join([f"{k}={v}" for k, v in dev_meta.items() if v]) or "Unknown"
@@ -820,7 +1052,9 @@ def handle(conn, addr):
                     "current": None,
                     "dialect": dialect,
                     "adb_unlocked": False,
-                    "discovered_branches": set()
+                    "discovered_branches": set(),
+                    "model": dev_meta.get("ProductClass", "Jio STB"),
+                    "rpc_counter": 0,
                 }
                 with SESSIONS_LOCK:
                     SESSIONS[session_id] = conn_sess
@@ -831,7 +1065,7 @@ def handle(conn, addr):
                 
                 relayed_inform = False
                 # Upstream Inform Relay if online and authenticated (ONLY if explicitly enabled)
-                relay_enabled = os.environ.get("ENABLE_UPSTREAM_RELAY", "").lower() in ("1", "true", "yes")
+                relay_enabled = _cli_args.relay or os.environ.get("ENABLE_UPSTREAM_RELAY", "").lower() in ("1", "true", "yes")
                 if relay_enabled and UPSTREAM_ONLINE and has_auth:
                     try:
                         log(f"{cid} [RELAY] Forwarding authenticated Inform to Real Jio ACS...")
@@ -851,39 +1085,24 @@ def handle(conn, addr):
                     except Exception as e:
                         log(f"{cid} [WARN] Upstream Inform relay failed ({e}), using local InformResponse fallback")
                 
-                # Standalone InformResponse (Undertow/Nginx Format)
+                # Standalone InformResponse (FerroSTB/GenieACS headers by default; Undertow opt-in)
                 if not relayed_inform:
                     resp_xml = inform_response_xml(dialect, req_id).encode("utf-8")
-                    date_hdr = get_http_date()
-                    resp_headers = {
-                        "Server": "nginx/1.30.1",
-                        "Date": date_hdr,
-                        "Content-Type": "text/xml; charset=utf-8",
-                        "Content-Length": str(len(resp_xml)),
-                        "X-Powered-By": "Undertow/3",
-                        "Set-Cookie": f"JSESSIONID={jsession}; path=/",
-                        "Connection": "keep-alive"
-                    }
-                    http_resp = (
-                        b"HTTP/1.1 200 OK\r\n"
-                        b"Server: nginx/1.30.1\r\n"
-                        b"Date: " + date_hdr.encode() + b"\r\n"
-                        b"Content-Type: text/xml; charset=utf-8\r\n"
-                        b"Content-Length: " + str(len(resp_xml)).encode() + b"\r\n"
-                        b"X-Powered-By: Undertow/3\r\n"
-                        b"Set-Cookie: JSESSIONID=" + jsession.encode() + b"; path=/\r\n"
-                        b"Set-Cookie: session=" + session_id.encode() + b"; path=/\r\n"
-                        b"Connection: keep-alive\r\n\r\n" + resp_xml
+                    http_resp, resp_headers = build_cwmp_http_response(
+                        "HTTP/1.1 200 OK",
+                        resp_xml,
+                        session_cookie=session_id,
+                        keep_alive=True,
                     )
                     s.sendall(http_resp)
-                    log(f"{cid} <<< [STANDALONE] InformResponse (ID={req_id}, root={dialect.root})")
-                    log_packet("OUTGOING", cid, "HTTP/1.1 200 OK", resp_headers, resp_xml, note="Local Standalone InformResponse")
+                    mode_tag = "FERROSTB" if FERROSTB_MODE else "STANDALONE"
+                    log(f"{cid} <<< [{mode_tag}] InformResponse (ID={req_id}, root={dialect.root}, cookie={session_id}, style={HEADER_STYLE})")
+                    log_packet("OUTGOING", cid, "HTTP/1.1 200 OK", resp_headers, resp_xml, note=f"Local {mode_tag} InformResponse ({HEADER_STYLE})")
                     continue
             
             # ---- CWMP: GETRPCMETHODS (OPTIONAL CPE QUERY) ----
             if "GetRPCMethods" in body_str:
-                m = re.search(r'<cwmp:ID[^>]*>([^<]+)</cwmp:ID>', body_str)
-                rpc_id = m.group(1).strip() if m else "0"
+                rpc_id = extract_cwmp_id(body_str)
                 dialect = conn_sess.get("dialect") if conn_sess else detect_dialect(body_str)
                 rpc_xml = (
                     f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"
@@ -903,24 +1122,7 @@ def handle(conn, addr):
                     f"</cwmp:GetRPCMethodsResponse></{dialect.env}:Body>\r\n"
                     f"</{dialect.env}:Envelope>"
                 ).encode("utf-8")
-                date_hdr = get_http_date()
-                resp_headers = {
-                    "Server": "nginx/1.30.1",
-                    "Date": date_hdr,
-                    "Content-Type": "text/xml; charset=utf-8",
-                    "Content-Length": str(len(rpc_xml)),
-                    "X-Powered-By": "Undertow/3",
-                    "Connection": "keep-alive"
-                }
-                http_resp = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    b"Server: nginx/1.30.1\r\n"
-                    b"Date: " + date_hdr.encode() + b"\r\n"
-                    b"Content-Type: text/xml; charset=utf-8\r\n"
-                    b"Content-Length: " + str(len(rpc_xml)).encode() + b"\r\n"
-                    b"X-Powered-By: Undertow/3\r\n"
-                    b"Connection: keep-alive\r\n\r\n" + rpc_xml
-                )
+                http_resp, resp_headers = build_cwmp_http_response("HTTP/1.1 200 OK", rpc_xml, keep_alive=True)
                 s.sendall(http_resp)
                 log(f"{cid} <<< GetRPCMethodsResponse")
                 log_packet("OUTGOING", cid, "HTTP/1.1 200 OK", resp_headers, rpc_xml, note="GetRPCMethodsResponse")
@@ -968,6 +1170,11 @@ def handle(conn, addr):
                                 new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "1", "is_adb": True, "desc": f"Discovered {name}"})
                             elif "fota" in low and "disable" in low:
                                 new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                            elif "fota" in low and "downgradeenable" in low:
+                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                            elif "fota" in low and "downgradevaliditydate" in low:
+                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:dateTime", "val": "2037-12-31T23:59:59.000Z", "is_adb": False, "desc": f"Discovered {name}"})
                     for a in reversed(new_actions):
                         sess["tasks"].insert(0, a)
                 else:
@@ -985,20 +1192,12 @@ def handle(conn, addr):
                 continue
             
             # ---- Unknown / Empty POST without active session ----
-            date_hdr = get_http_date()
-            resp_headers = {
-                "Server": "nginx/1.30.1",
-                "Date": date_hdr,
-                "Content-Length": "0",
-                "Connection": "keep-alive"
-            }
-            s.sendall(
-                b"HTTP/1.1 204 No Content\r\n"
-                b"Server: nginx/1.30.1\r\n"
-                b"Date: " + date_hdr.encode() + b"\r\n"
-                b"Content-Length: 0\r\n"
-                b"Connection: keep-alive\r\n\r\n"
+            http_resp, resp_headers = build_cwmp_http_response(
+                "HTTP/1.1 204 No Content",
+                b"",
+                keep_alive=(not FERROSTB_MODE),
             )
+            s.sendall(http_resp)
             log(f"{cid} <<< 204 No Content (untracked session)", to_stdout=is_tr069_port)
             log_packet("OUTGOING", cid, "HTTP/1.1 204 No Content", resp_headers, None, note="204 Untracked Session")
             continue
@@ -1032,22 +1231,35 @@ def main():
         log("  Jio STB Universal Mock ACS (Relay + Standalone Dual)    ")
         log(f"  Packet Log: {PACKET_LOG_FILE}")
         
-        log(f"  Target STB Family: {TARGET_MODEL.upper()} Series (Dual Auto-Switch Enabled)")
-        log("  Active Certificates: eMudhra (forged_chain.pem) + RILROOTCA (acs_chain.pem)")
-        log("  Runtime Failover: Instant auto-switch between eMudhra and RILROOTCA on TLS alert")
+        initial_cert = get_cert_name(get_client_context("0.0.0.0"))
+        lock_label = "LOCKED (Manual Single-Cert)" if LOCK_CERT else "Dual Auto-Switch Enabled"
+        log(f"  Target STB Family: {TARGET_MODEL.upper()} Series ({lock_label})")
+        log(f"  Initial Certificate: {initial_cert} ({os.path.basename(CERT_FILE)})")
+        log("  Available Chains: eMudhra (forged_chain.pem) + RILROOTCA (acs_chain.pem)")
+        if LOCK_CERT:
+            log("  Runtime Failover: Disabled (--lock-cert / manual cert attack mode)")
+        else:
+            log("  Runtime Failover: Instant auto-switch between eMudhra and RILROOTCA on TLS alert")
         
-        # Upstream relay is opt-in; default is rock-solid offline standalone (Zero-401 Direct Unlock)
-        relay_requested = os.environ.get("ENABLE_UPSTREAM_RELAY", "").lower() in ("1", "true", "yes")
+        # Upstream relay is opt-in; default is rock-solid offline standalone (GenieACS/FerroSTB header parity)
+        relay_requested = _cli_args.relay or os.environ.get("ENABLE_UPSTREAM_RELAY", "").lower() in ("1", "true", "yes")
         if relay_requested:
-            log("  Checking upstream connectivity to Real Jio ACS (49.40.134.113:8443)...")
+            via_str = f" via proxy {UPSTREAM_PROXY}" if UPSTREAM_PROXY else ""
+            log(f"  Checking upstream connectivity to Real Jio ACS ({REAL_ACS_IP}:{REAL_ACS_PORT}{via_str})...")
             UPSTREAM_ONLINE = test_upstream_connectivity(timeout=1.5)
             if UPSTREAM_ONLINE:
-                log("  [+] Mode: ONLINE RELAY (JioFiber WAN Active - Upstream ACS Reachable)")
+                challenge_str = "w/ 401 Digest Relay" if not _cli_args.no_401 else "Zero-401 Mode"
+                log(f"  [+] Mode: ONLINE RELAY ({challenge_str} - Upstream ACS Reachable)")
             else:
                 log("  [!] Mode: OFFLINE STANDALONE (Upstream ACS Unreachable - Falling back to local unlock)")
         else:
             UPSTREAM_ONLINE = False
-            log("  [+] Mode: STANDALONE OFFLINE (Default - Zero-401 Direct Unlock for All Models)")
+            if LOCAL_401:
+                log(f"  [+] Mode: OFFLINE LOCAL 401 DIGEST (Simulated CPEDigestLogin | headers={HEADER_STYLE})")
+            elif FERROSTB_MODE:
+                log("  [+] Mode: FERROSTB PARITY (Win7 Safe | Strict GenieACS Headers + Single Session Cookie)")
+            else:
+                log(f"  [+] Mode: STANDALONE OFFLINE (Zero-401 Direct Unlock | headers={HEADER_STYLE})")
 
         # Initialize packet log file immediately so all diagnostic files exist on startup
         try:

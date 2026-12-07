@@ -102,9 +102,78 @@ def parse_question(packet):
     qtype, qclass = struct.unpack_from("!HH", packet, after_name)
     return name, qtype, qclass, after_name + 4
 
+_ipv6_warned = set()
+
+def check_ipv6_leak_signal(name, qtype, client_ip, log_path):
+    """Flag explicit IPv6 transport or -v6 hostnames so router/hotspot leaks stand out."""
+    is_v6_transport = ":" in str(client_ip)
+    is_v6_host = "-v6." in name.lower()
+    if not (is_v6_transport or is_v6_host):
+        return
+    key = (client_ip, name.lower(), qtype)
+    if key in _ipv6_warned:
+        return
+    _ipv6_warned.add(key)
+    hint = "Disable IPv6 / RDNSS on router or Windows Hotspot if CWMP Inform stalls!"
+    msg = f"[IPv6-LEAK!] {client_ip} queried '{name}' (qtype={qtype}) -> blocked/steered. {hint}"
+    print(msg, flush=True)
+    try:
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
+def start_ipv6_dns_sinkholes(dns_port, udp_loop_fn, tcp_handler_cls=None, threads=None):
+    """Bind optional IPv6 [::]:53 UDP (+ TCP) sinkholes so IPv6 DNS queries cannot escape."""
+    cleanup_items = []
+    if not getattr(socket, "has_ipv6", False):
+        return cleanup_items
+    try:
+        udp6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        udp6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            udp6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        except Exception:
+            pass
+        udp6.bind(("::", dns_port))
+        t = threading.Thread(target=udp_loop_fn, args=(udp6,), daemon=True)
+        if threads is not None:
+            threads.append(t)
+        else:
+            t.start()
+        cleanup_items.append(("sock", udp6))
+        print(f"[DNS-IPv6] IPv6 UDP sinkhole listening on [::]:{dns_port}", flush=True)
+    except Exception:
+        pass
+
+    if tcp_handler_cls is not None:
+        try:
+            class _Tcp6Server(socketserver.ThreadingTCPServer):
+                address_family = socket.AF_INET6
+                allow_reuse_address = True
+                daemon_threads = True
+                def server_bind(self):
+                    try:
+                        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                    except Exception:
+                        pass
+                    super().server_bind()
+            tcp6 = _Tcp6Server(("::", dns_port), tcp_handler_cls)
+            t = threading.Thread(target=tcp6.serve_forever, daemon=True)
+            if threads is not None:
+                threads.append(t)
+            else:
+                t.start()
+            cleanup_items.append(("server", tcp6))
+            print(f"[DNS-IPv6] IPv6 TCP sinkhole listening on [::]:{dns_port}", flush=True)
+        except Exception:
+            pass
+    return cleanup_items
+
 def local_dns_answer(query, client_ip):
     name, qtype, qclass, question_end = parse_question(query)
     query_id, request_flags = struct.unpack_from("!HH", query, 0)
+    check_ipv6_leak_signal(name, qtype, client_ip, BASE / "captive_lab.log")
     
     flags = 0x8400 | (request_flags & 0x0100)
     answer = b""
@@ -266,9 +335,38 @@ def ntp_loop(sock):
         except socket.timeout: continue
         except: pass
 
+_seen_http_paths = set()
+
+def log_captive_http_request(raw_bytes, client_ip, log_path):
+    """Log non-generate_204 HTTP endpoints once per (host, req_line) to surface hidden boot probes."""
+    try:
+        raw_text = raw_bytes.decode("latin1", errors="replace")
+        lines = raw_text.split("\r\n")
+        req_line = lines[0].strip() if lines else ""
+        if not req_line:
+            return
+        if "generate_204" in req_line or "gen_204" in req_line:
+            return
+        host = "-"
+        for l in lines[1:]:
+            if ":" in l:
+                k, v = l.split(":", 1)
+                if k.strip().lower() == "host":
+                    host = v.strip()
+                    break
+        key = (host.lower(), req_line)
+        if len(_seen_http_paths) < 100 and key not in _seen_http_paths:
+            _seen_http_paths.add(key)
+            msg = f"[PORTAL-NON204] {client_ip} -> {req_line} (Host: {host})"
+            print(msg, flush=True)
+            with open(log_path, "a", encoding="utf-8") as lf:
+                lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+    except Exception:
+        pass
+
 def handle_http_portal(conn, addr):
     try:
-        data = conn.recv(1024)
+        data = conn.recv(2048)
         date_hdr = get_http_date()
         if data:
             req_line = data.decode('latin1', errors='ignore').split('\r\n')[0]
@@ -290,6 +388,8 @@ def handle_http_portal(conn, addr):
                         lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
                 except: pass
                 return
+
+            log_captive_http_request(data, addr[0], BASE / "captive_lab.log")
             
             msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204 (Date: {date_hdr})"
             print(msg, flush=True)
@@ -398,6 +498,8 @@ def main():
     if dns_tcp:
         threads.append(threading.Thread(target=dns_tcp.serve_forever, daemon=True))
 
+    v6_sinkholes = start_ipv6_dns_sinkholes(DNS_PORT, udp_dns_loop, DnsTcpHandler, threads)
+
     # 3. DHCP Server
     dhcp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     dhcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -461,6 +563,14 @@ def main():
         except: pass
         try: ntp.close()
         except: pass
+        for kind, obj in v6_sinkholes:
+            try:
+                if kind == "server":
+                    obj.shutdown()
+                    obj.server_close()
+                else:
+                    obj.close()
+            except: pass
         if dns_tcp:
             try:
                 dns_tcp.shutdown()

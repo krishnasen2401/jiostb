@@ -19,7 +19,7 @@ import time
 import base64
 import argparse
 
-from captive_lab import build_ntp_reply, get_http_date
+from captive_lab import build_ntp_reply, get_http_date, check_ipv6_leak_signal, start_ipv6_dns_sinkholes, log_captive_http_request
 
 try:
     from Crypto.Cipher import AES
@@ -101,6 +101,7 @@ def parse_question(packet):
 def local_dns_answer(query, client_ip):
     name, qtype, qclass, question_end = parse_question(query)
     query_id, request_flags = struct.unpack_from("!HH", query, 0)
+    check_ipv6_leak_signal(name, qtype, client_ip, DNS_LOG)
     flags = 0x8400 | (request_flags & 0x0100)
     answer = b""
     answer_count = 0
@@ -244,6 +245,7 @@ def handle_http_portal(conn, addr):
                 conn.sendall(resp)
                 msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returned forged FTTH netcheck token"
             else:
+                log_captive_http_request(raw, addr[0], PORTAL_LOG)
                 msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204 (Date: {date_hdr})"
                 resp = (
                     b"HTTP/1.1 204 No Content\r\n"
@@ -384,6 +386,7 @@ def main():
             sys.exit(1)
     threading.Thread(target=udp_dns_loop, args=(dns_sock,), daemon=True).start()
     print("[DNS] UDP DNS Server listening on port 53", flush=True)
+    start_ipv6_dns_sinkholes(DNS_PORT, udp_dns_loop, None, None)
 
     # Start DHCP (if Ethernet mode)
     if ENABLE_DHCP:

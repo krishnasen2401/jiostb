@@ -212,6 +212,17 @@ function Convert-PrefixToMask {
     }
 }
 
+function Disable-LabAdapterIPv6 {
+    param($Adapter)
+    if (-not $Adapter) { return }
+    if (Get-Command Set-NetIPInterface -ErrorAction SilentlyContinue) {
+        Set-NetIPInterface -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv6 -Forwarding Disabled -RouterDiscovery Disabled -ManagedAddressConfiguration Disabled -OtherStatefulConfiguration Disabled -Advertising Disabled -ErrorAction SilentlyContinue
+    } else {
+        $ifName = $Adapter.Name
+        & netsh.exe interface ipv6 set interface "interface=$ifName" forwarding=disabled routerdiscovery=disabled managedaddress=disabled otherstateful=disabled advertise=disabled 2>$null | Out-Null
+    }
+}
+
 function Set-LabAdapterStaticAndAliases {
     param(
         $Adapter,
@@ -220,10 +231,10 @@ function Set-LabAdapterStaticAndAliases {
         [string[]]$AliasIPs = @()
     )
     & netsh.exe interface portproxy reset | Out-Null
+    Disable-LabAdapterIPv6 -Adapter $Adapter
 
     if (Get-Command New-NetIPAddress -ErrorAction SilentlyContinue) {
         Set-NetIPInterface -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -Forwarding Disabled -ErrorAction SilentlyContinue
-        Set-NetIPInterface -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv6 -Forwarding Disabled -ErrorAction SilentlyContinue
         Get-NetRoute -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Remove-NetRoute -Confirm:$false -ErrorAction SilentlyContinue
         Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -ne '127.0.0.1' } | Remove-NetIPAddress -Confirm:$false -ErrorAction SilentlyContinue
         Set-NetIPInterface -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -Dhcp Disabled -ErrorAction SilentlyContinue
@@ -237,7 +248,6 @@ function Set-LabAdapterStaticAndAliases {
         $mask = Convert-PrefixToMask -PrefixLength $PrefixLength
         $ifName = $Adapter.Name
         & netsh.exe interface ipv4 set interface "interface=$ifName" forwarding=disabled | Out-Null
-        & netsh.exe interface ipv6 set interface "interface=$ifName" forwarding=disabled 2>$null | Out-Null
         & netsh.exe interface ipv4 set address "name=$ifName" source=static "address=$PrimaryIP" "mask=$mask" gateway=none | Out-Null
         foreach ($alias in $AliasIPs) {
             & netsh.exe interface ipv4 add address "name=$ifName" "address=$alias" mask=255.255.255.255 | Out-Null
@@ -309,6 +319,7 @@ function Add-LabHotspotIPs {
         [int]$PrefixLength = 24,
         [string[]]$AliasIPs = @()
     )
+    Disable-LabAdapterIPv6 -Adapter $Adapter
     if (Get-Command Get-NetIPAddress -ErrorAction SilentlyContinue) {
         $currentIPs = @((Get-NetIPAddress -InterfaceIndex $Adapter.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress)
         if ($currentIPs -notcontains $LabAddress) {
@@ -343,7 +354,7 @@ function Remove-LabFirewallRules {
         }
         Get-NetFirewallRule -DisplayName 'Block 443 Noise' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
     } else {
-        $suffixes = @('Allow-UDP', 'Allow-TCP', 'Block-Port443', 'Allow-ICMP', 'Isolate-Subnet')
+        $suffixes = @('Allow-UDP', 'Allow-TCP', 'Block-Port443', 'Allow-ICMP', 'Isolate-Subnet', 'Block-IPv6-Out', 'Block-IPv6-DHCP', 'Block-IPv6-RA', 'Block-IPv6-RS', 'Block-IPv6-InPorts')
         foreach ($p in $Prefixes) {
             foreach ($s in $suffixes) {
                 & netsh.exe advfirewall firewall delete rule "name=$p-$s" | Out-Null
@@ -361,10 +372,17 @@ function Set-LabFirewallRules {
     )
     Remove-LabFirewallRules -Prefixes @($Prefix)
 
+    $ipv6NonLoopback = @('2000::/3', 'fc00::/7', 'fe80::/10', 'ff00::/8')
+
     if (Get-Command New-NetFirewallRule -ErrorAction SilentlyContinue) {
         New-NetFirewallRule -DisplayName "$Prefix-Allow-UDP" -Group $Prefix -Direction Inbound -Action Allow -Protocol UDP -LocalPort 53,67,123 -LocalAddress Any -RemoteAddress Any -Profile Any | Out-Null
         New-NetFirewallRule -DisplayName "$Prefix-Allow-TCP" -Group $Prefix -Direction Inbound -Action Allow -Protocol TCP -LocalPort 53,80,7443,7547,8080,8443,9443 -LocalAddress Any -RemoteAddress Any -Profile Any | Out-Null
         New-NetFirewallRule -DisplayName "$Prefix-Block-Port443" -Group $Prefix -Direction Inbound -Action Block -Protocol TCP -LocalPort 443 -LocalAddress Any -RemoteAddress Any -Profile Any | Out-Null
+        New-NetFirewallRule -DisplayName "$Prefix-Block-IPv6-Out" -Group $Prefix -Direction Outbound -Action Block -Protocol Any -RemoteAddress $ipv6NonLoopback -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "$Prefix-Block-IPv6-DHCP" -Group $Prefix -Direction Inbound -Action Block -Protocol UDP -LocalPort 546,547 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "$Prefix-Block-IPv6-RA" -Group $Prefix -Direction Inbound -Action Block -Protocol ICMPv6 -IcmpType 134 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "$Prefix-Block-IPv6-RS" -Group $Prefix -Direction Inbound -Action Block -Protocol ICMPv6 -IcmpType 133 -Profile Any -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule -DisplayName "$Prefix-Block-IPv6-InPorts" -Group $Prefix -Direction Inbound -Action Block -Protocol TCP -LocalPort 80,443,7443,7547,8080,8443,9443 -RemoteAddress $ipv6NonLoopback -Profile Any -ErrorAction SilentlyContinue | Out-Null
         if ($AllowIcmp) {
             New-NetFirewallRule -DisplayName "$Prefix-Allow-ICMP" -Group $Prefix -Direction Inbound -Action Allow -Protocol ICMPv4 -LocalAddress Any -RemoteAddress Any -Profile Any | Out-Null
         }
@@ -373,9 +391,15 @@ function Set-LabFirewallRules {
         }
     } else {
         # Windows 7 / netsh advfirewall fallback
+        $v6List = $ipv6NonLoopback -join ','
         & netsh.exe advfirewall firewall add rule "name=$Prefix-Allow-UDP" dir=in action=allow protocol=UDP localport=53,67,123 profile=any | Out-Null
         & netsh.exe advfirewall firewall add rule "name=$Prefix-Allow-TCP" dir=in action=allow protocol=TCP localport=53,80,7443,7547,8080,8443,9443 profile=any | Out-Null
         & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-Port443" dir=in action=block protocol=TCP localport=443 profile=any | Out-Null
+        & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-IPv6-Out" dir=out action=block "remoteip=$v6List" profile=any | Out-Null
+        & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-IPv6-DHCP" dir=in action=block protocol=UDP localport=546,547 profile=any | Out-Null
+        & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-IPv6-RA" dir=in action=block protocol=icmpv6:134,any profile=any | Out-Null
+        & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-IPv6-RS" dir=in action=block protocol=icmpv6:133,any profile=any | Out-Null
+        & netsh.exe advfirewall firewall add rule "name=$Prefix-Block-IPv6-InPorts" dir=in action=block protocol=TCP localport=80,443,7443,7547,8080,8443,9443 "remoteip=$v6List" profile=any | Out-Null
         if ($AllowIcmp) {
             & netsh.exe advfirewall firewall add rule "name=$Prefix-Allow-ICMP" dir=in action=allow protocol=icmpv4 profile=any | Out-Null
         }

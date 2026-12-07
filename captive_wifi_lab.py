@@ -8,7 +8,7 @@ import struct
 import threading
 import time
 
-from captive_lab import build_ntp_reply, get_http_date
+from captive_lab import build_ntp_reply, get_http_date, check_ipv6_leak_signal, start_ipv6_dns_sinkholes, log_captive_http_request
 
 try:
     from Crypto.Cipher import AES
@@ -82,6 +82,7 @@ def parse_question(packet):
 def local_dns_answer(query, client_ip):
     name, qtype, qclass, question_end = parse_question(query)
     query_id, request_flags = struct.unpack_from("!HH", query, 0)
+    check_ipv6_leak_signal(name, qtype, client_ip, BASE / "captive_wifi_lab.log")
     
     flags = 0x8400 | (request_flags & 0x0100)
     answer = b""
@@ -255,7 +256,7 @@ def ntp_loop(sock):
 
 def handle_http_portal(conn, addr):
     try:
-        data = conn.recv(1024)
+        data = conn.recv(2048)
         date_hdr = get_http_date()
         if data:
             req_line = data.decode('latin1', errors='ignore').split('\r\n')[0]
@@ -278,6 +279,8 @@ def handle_http_portal(conn, addr):
                 except Exception:
                     pass
                 return
+
+            log_captive_http_request(data, addr[0], BASE / "captive_wifi_lab.log")
             
             msg = f"[PORTAL] {addr[0]} >>> {req_line} -> returning HTTP 204 (Date: {date_hdr})"
             print(msg, flush=True)
@@ -404,6 +407,8 @@ def main():
     if dns_tcp:
         threads.append(threading.Thread(target=dns_tcp.serve_forever, daemon=True))
 
+    v6_sinkholes = start_ipv6_dns_sinkholes(DNS_PORT, udp_dns_loop, DnsTcpHandler, threads)
+
     # 3. NTP UDP
     # Ensure Windows Time service does not hold port 123
     try:
@@ -479,6 +484,15 @@ def main():
             ntp.close()
         except Exception:
             pass
+        for kind, obj in v6_sinkholes:
+            try:
+                if kind == "server":
+                    obj.shutdown()
+                    obj.server_close()
+                else:
+                    obj.close()
+            except Exception:
+                pass
         try:
             dns_tcp.shutdown()
             dns_tcp.server_close()

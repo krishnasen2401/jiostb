@@ -1,7 +1,15 @@
 #Requires -RunAsAdministrator
 param(
     [string]$AcsScript = 'mock_acs_universal.py',
-    [string]$Model = 'jms'
+    [string]$Model = 'auto',
+    [switch]$LockCert,
+    [switch]$Relay,
+    [switch]$FerroStb,
+    [switch]$Local401,
+    [string]$UpstreamHost = '',
+    [string]$UpstreamPort = '',
+    [string]$ProxyUrl = '',
+    [string]$CustomCert = ''
 )
 $ErrorActionPreference = 'Continue'
 if (-not $PSScriptRoot) {
@@ -49,10 +57,28 @@ Start-Sleep -Seconds 2
 Set-LabFirewallRules -Prefix 'LocalLab' -AllowIcmp -IsolateSubnet
 
 $env:STB_MODEL = $Model
+$env:LOCK_CERT = if ($LockCert) { '1' } else { '0' }
+$env:ENABLE_UPSTREAM_RELAY = if ($Relay) { '1' } else { '0' }
+$env:ENABLE_401_CHALLENGE = if ($Relay) { '1' } else { '0' }
+$env:FERROSTB_MODE = if ($FerroStb) { '1' } else { '0' }
+$env:LOCAL_401 = if ($Local401) { '1' } else { '0' }
+if ($UpstreamHost) { $env:REAL_ACS_IP = $UpstreamHost }
+if ($UpstreamPort) { $env:REAL_ACS_PORT = $UpstreamPort }
+if ($ProxyUrl) { $env:UPSTREAM_PROXY = $ProxyUrl }
 $python = (Get-Command python -ErrorAction Stop).Source
 $env:CAPTIVE_BIND_IP = '0.0.0.0'
-Write-Host "Starting Mock ACS Server ($AcsScript --model $Model)..."
-Start-Process -FilePath (Join-Path $base 'scripts\run-acs-window.bat') -ArgumentList "$AcsScript --model $Model" -WorkingDirectory $base
+$acsArgs = @($AcsScript, '--model', $Model)
+if ($LockCert) { $acsArgs += '--lock-cert' }
+if ($Relay) { $acsArgs += @('--relay', '--challenge-401') }
+if ($FerroStb) { $acsArgs += '--ferrostb' }
+if ($Local401) { $acsArgs += '--local-401' }
+if ($UpstreamHost) { $acsArgs += @('--upstream-host', "`"$UpstreamHost`"") }
+if ($UpstreamPort) { $acsArgs += @('--upstream-port', $UpstreamPort) }
+if ($ProxyUrl) { $acsArgs += @('--proxy', "`"$ProxyUrl`"") }
+if ($CustomCert) { $acsArgs += @('--cert', "`"$CustomCert`"") }
+$acsArgString = $acsArgs -join ' '
+Write-Host "Starting Mock ACS Server ($acsArgString)..."
+Start-Process -FilePath (Join-Path $base 'scripts\run-acs-window.bat') -ArgumentList $acsArgString -WorkingDirectory $base
 Write-Host ""
 Write-Host "==========================================================" -ForegroundColor Green
 Write-Host ">>> ACTION: POWER-CYCLE (REBOOT) THE JIO STB NOW! <<<" -ForegroundColor Yellow

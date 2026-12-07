@@ -47,11 +47,14 @@ To ensure a smooth, error-free unlock on your first try, follow these critical r
 >    Windows Defender Firewall or third-party suites (**Quick Heal**, **McAfee**, **Norton**) will silently drop inbound packets on ports `53` (DNS) and `8443`/`9443` (TR-069). **Turn them OFF for 15 minutes** while unlocking.
 > 2. **Always Cold Power-Cycle (12V DC Plug):**  
 >    **Do NOT use the remote power button!** Jio STB remote power only puts the device into a low-power standby state (`suspend-to-RAM`) where TR-069 does **not** re-initialize. You **must pull the physical 12V DC adapter barrel plug** from the back of the box, wait 5 seconds, and plug it back in.
-> 3. **Select Unlock Mode:**  
+> 3. **Select Attack / Certificate Mode:**  
 >    When the script prompts for unlock mode:
->    * Press `1` for **Universal Auto-Select [DEFAULT]** (covers all hardware: `JHSD200`, `JHSC200`, `JMSC200A`, `JMSD200A`, `JMSB200A`, AirFiber).
->    * Press `2` for **Original Zero-401 Lab [RECOMMENDED FOR JMSD200 & FAILING BOXES]** $\to$ runs the untouched standalone initial release from `original_repo/`.
->    * Press `3` for **Legacy / Custom fallback** $\to$ loads `acs_chain.pem`.
+>    * `[1]` **Auto-Detect [DEFAULT]** (`auto`): Offline Zero-401 with automatic failover between `eMudhra` (`forged_chain.pem`) and `RILROOTCA` (`acs_chain.pem`).
+>    * `[2]` **Manual: eMudhra Only** (`emudhra`, locked): JHS Series (`JHSB200`, `JHSC200`, `JHSD200`).
+>    * `[3]` **Manual: RILROOTCA Only** (`rilrootca`, locked): JMS Series (`JMSC200A`, `JMSD200A`, legacy builds).
+>    * `[4]` / `[5]` **JMS / JHS Priority**: Starts on `RILROOTCA` (`jms`) or `eMudhra` (`jhs`) with auto-fallback if rejected.
+>    * `[6]` **Online Relay Hijack**: Relays live Inform/401 challenges via JioFiber WAN (`49.40.134.113:8443`), then hijacks at Empty POST (with Auto / eMudhra / RILROOTCA cert choice).
+>    * **IPv6 Blocker:** Lab scripts automatically bind IPv6 `[::]:53` DNS sinkholes and install IPv6 Router Discovery / DHCPv6 / ICMPv6 RA firewall blocks (removed cleanly on teardown / `KILL_LAB.bat`).
 > 4. **Stuck in a Loop or TLS Error? Perform a Quick Factory Reset:**  
 >    If your STB repeatedly rejects TLS (`SSLV3_ALERT_CERTIFICATE_UNKNOWN`) or gets stuck in a captive portal polling loop (`/generate_204` or `/cloud_dvr/...`), the internal `com.jio.tr069client` daemon has entered an **exponential backoff state** in `/data` from an earlier interrupted session.  
 >    **Fix:** Perform a **Factory Reset** on the STB (**Settings** $\to$ **Device Preferences** $\to$ **Reset** $\to$ **Erase Everything**, or hold the bottom pinhole recovery button while powering on). During the fresh Initial Setup Wizard, connect to the lab. In this clean state, the STB immediately prioritizes TR-069 provisioning and unlocks on the very first boot!
@@ -202,6 +205,11 @@ The toolkit bundles an optimized build of **[Lucifer7535/micbridge](https://gith
 > - **Smart Error Detection:** If speech recognition fails or times out without audio, MicBridge cleanly dismisses the overlay without injecting garbage text.
 
 It is installed and enabled automatically during **1-Click Full Setup**, or selectable manually via **Option 7 $\to$ Option 2** in `post_adb_setup.py`.
+
+### Post-Setup Hardening, Permissions & Adblock DNS (`1CLICK_POST_ADB_SETUP.bat`)
+* **Anti-`11.4.5` OTA Lockdown & Per-App Restore (Option `6`):** Disables `com.jio.tr069client`, `insight.tr069.client`, `com.jio.store`, OTA updaters (`com.iwedia.*`, `com.jio.httpupdate`, `com.jio.usbupdate`), promo screensavers/inactivity timers (`com.jio.stb.screensaver`, `com.jiostb.inactivitytimer`), and the blocked `package_verifier_enable` deadlock automatically during setup. Use **Option `6` (Package Manager & Individual Restore Center)** anytime to restore `com.jio.tr069client`, `com.jio.store`, Voice Assistant, OTA updaters, or any individual package.
+* **Auto-Granted Install & Runtime Permissions (Option `1` / `3` / `10`):** Installs bundled APKs with `-g` and automatically pre-grants `REQUEST_INSTALL_PACKAGES` ("Install unknown apps"), storage, `WRITE_SECURE_SETTINGS`, `SYSTEM_ALERT_WINDOW`, `GET_USAGE_STATS`, and battery optimization exemptions for OpenShelf, Aptoide TV, TV Bro, Shevery, Projectivy, Monet, TVHome, KeyMapper, MicBridge, Cast Receiver, and installed third-party stores/file managers (plus custom package support in **Option `10`**).
+* **Custom Private DNS / DoT Adblock (Option `9`):** Configure system-wide DNS-over-TLS using **AdGuard DNS** (`dns.adguard-dns.com`), **ControlD Free AdBlock** (`p2.freedns.controld.com` — uBlock/Hagezi filters), **Mullvad AdBlock** (`adblock.dns.mullvad.net`), **NextDNS** (`<id>.dns.nextdns.io`), **Cloudflare** (`one.one.one.one`), **Google** (`dns.google`), or any **custom DoT hostname** (e.g. a custom ControlD uBlock endpoint or self-hosted AdGuard Home). Reboot the STB after changing Private DNS to flush `resolvedIpCache`.
 
 > [!TIP]
 > For complete instructions on permanently replacing the iWedia launcher, configuring custom button mappings, and logging into JioTV+ on any non-Jio ISP using mobile OTP, see the **[`DEBLOAT_GUIDE.md`](DEBLOAT_GUIDE.md)**!
@@ -539,9 +547,10 @@ All batch scripts automatically prioritize this internal `bin/` directory if ADB
 
 ```
 jio-fota-toolkit/
-├── ⚡ UNLOCK_ADB_ETHERNET.bat          # 1-Click: ADB Unlock via P2P Ethernet
-├── ⚡ UNLOCK_ADB_WIFI.bat              # 1-Click: ADB Unlock via Wi-Fi Hotspot
-├── ⚡ 1CLICK_POST_ADB_SETUP.bat        # 1-Click: Complete Debloat, Monet Launcher & Hotkeys
+├── ⚡ UNLOCK_ADB_ETHERNET.bat          # 1-Click: ADB Unlock via P2P Ethernet (Manual Certs + Relay + IPv6 Block)
+├── ⚡ UNLOCK_ADB_WIFI.bat              # 1-Click: ADB Unlock via Wi-Fi Hotspot (Manual Certs + Relay + IPv6 Block)
+├── ⚡ 1CLICK_POST_ADB_SETUP.bat        # 1-Click: Debloat (incl. TR-069/JioStore), DoT & Per-App Restore
+├── 🩺 CHECK_LAB_HEALTH.bat             # 1-Click: Pre-flight port check & synthetic TLS+CWMP simulator
 ├── ⚡ CAPTURE_FIRMWARE_ETHERNET.bat    # 1-Click: Firmware Capture via Ethernet
 ├── ⚡ CAPTURE_FIRMWARE_WIFI.bat        # 1-Click: Firmware Capture via Wi-Fi Hotspot
 ├── ⚡ QUERY_JIO_ACS.bat                # 1-Click: Standalone PC ACS Query
@@ -554,9 +563,10 @@ jio-fota-toolkit/
 │   ├── AdbWinApi.dll
 │   └── AdbWinUsbApi.dll
 │
-├── 🐍 post_adb_setup.py                # Post-ADB lockdown, debloater & setup engine
-├── 🐍 mock_acs_universal.py           # Multi-stage ADB & Downgrade CWMP injector
-├── 🐍 mock_acs.py                     # Legacy single-shot CWMP injector
+├── 🐍 post_adb_setup.py                # Post-ADB lockdown (blocks TR-069/JioStore, per-app restore, pre-grants permissions, Custom/AdGuard/ControlD DoT)
+├── 🐍 doctor_lab.py                    # Pre-flight port/cert check & synthetic CWMP simulator
+├── 🐍 mock_acs.py                      # Unified CWMP injector (auto/manual certs, relay, DowngradeEnable on by default, SNI peek)
+├── 🐍 mock_acs_universal.py            # Compatibility wrapper delegating to mock_acs.py
 ├── 🐍 captive_lab.py                  # Ethernet captive server (DHCP, DNS, NTP, 204)
 ├── 🐍 captive_wifi_lab.py             # Wi-Fi captive server
 ├── 🐍 fota_captive_lab.py             # FOTA captive responder
@@ -589,7 +599,9 @@ jio-fota-toolkit/
 ├── 📄 FIRMWARE_CATALOG.md              # Hardware matrix & direct download links
 ├── 📄 DEBLOAT_GUIDE.md                 # Complete debloating & hotkey mapping guide
 │
-└── 📂 scripts/                         # PowerShell automation backends
+└── 📂 scripts/                         # PowerShell automation & cert helpers
+    ├── forge_emudhra_chain.py          # Offline/online eMudhra P-384 forged_chain.pem re-minter
+    ├── lab-helpers.ps1                 # Shared Win7/10/11 adapter, IPv6 blocker & firewall helpers
     ├── start-adb-ethernet.ps1
     ├── start-adb-wifi.ps1
     ├── start-ethernet-lab.ps1
@@ -607,10 +619,11 @@ This toolkit builds upon the foundational reverse-engineering and research contr
 * **[wingedpanther / OpenShelf](https://github.com/wingedpanther/openshelf):** For the exceptional open-source Android TV app store that installs FOSS TV apps directly from GitHub releases via remote control.
 * **[OnlyTech Forums Community & stbuser88](https://onlytech.com/threads/jio-stb-sideload-apps-successfully.42903/page-7#post-722045):** For dumping the eMMC of the `JHSC200v3` and extracting 39 live official OTA package links across Franklin, SDMC, MSTB, and Curie platforms.
 * **[GaneshT2305 / jiostb-setup](https://github.com/GaneshT2305/jiostb-setup):** For diagnosing Jio's `PackageManagerService` `Relax SCAN_REQUIRE_KNOWN` reboot-reset behavior (`pm uninstall --user 0`), JioTV+ v6 split APK setup, and Kodi EPG automation.
+* **[Ferro-Foundry / FerroSTB (eadxmz/FerroSTB)](https://github.com/Ferro-Foundry/FerroSTB):** Single-binary Rust/Slint Jio STB provisioner & toolbox introducing shallow CWMP discovery, `-v6.` / `AAAA` leak detection, patched `11.4.5+` TLS alert 48 diagnostics, and post-unlock ADB automation.
 * **[JFC-Group / Housekeeping-PoC](https://github.com/JFC-Group/Housekeeping-PoC):** Foundational security research uncovering Jio's internal TR-069 CWMP housekeeping parameters and native CPE secret keys.
-* **[ilikechocopies / sideload-jiostb](https://github.com/ilikechocopies/sideload-jiostb):** Pioneering work on Dockerized captive DNS interception and proving ADB sideloading viability on modern Jio STBs.
-* **[shrikant0007 / jadedFella (jhsc200-sideload)](https://github.com/jadedFella/jhsc200-sideload):** Early documentation, shell scripts, and Android 9 payload analysis on SDMC JHS C200 hardware.
-* **[ramneet4002 / STB-Comprehensive-Guide](https://github.com/ramneet4002/STB-Comprehensive-Guide):** Detailed hardware categorization, community troubleshooting reports, and network traces.
+* **[ilikechocopies / sideload-jiostb](https://github.com/ilikechocopies/sideload-jiostb):** Streamlined Dockerized captive DNS / GenieACS interception guide with `jhs_stage1.sh` CLU probes and `doctor.py` chain health diagnostics.
+* **[shrikant0007 / jadedFella (jhsc200-sideload)](https://github.com/jadedFella/jhsc200-sideload):** Early documentation, shell scripts, and Android 9 / JHS payload analysis on SDMC hardware.
+* **[ramneet4002 / STB-Comprehensive-Guide](https://github.com/ramneet4002/STB-Comprehensive-Guide):** Comprehensive JMSC200A/JMSK200A direct-Ethernet and router walkthroughs (`eth_server.py`, `pass_front.py`, `restore_and_protect.py`) and detailed curated package policies.
 * **The XDA Forums & Reddit Communities:** All community testers and contributors who shared packet captures, model revisions, and hardware teardowns.
 
 ---
