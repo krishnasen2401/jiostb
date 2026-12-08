@@ -76,6 +76,7 @@ These devices use Google's Android Seamless A/B system partition architecture (`
 
 | Model Code | Device Target | Firmware Version | Android OS | Package Size | Direct Download URL |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| **SA002_19** | Jio 4K OTT STB (`JMSC200A` / `ohm` unified A/B) | `25.1.9` *(Build `8`, Sep 18 2026)* | **Android 11 (API 30)** | **811,455,257 bytes** (~773.9 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN1003/SA002_19/InuBbpVTZj.zip) |
 | **JMSD200A** | Jio STB (AirFiber / Amlogic) | `25.1.9` | **Android 11 (API 30)** | Factory / OTA | `JioSTB-JMSD200A-25.1.9` (Option 1 `acs_chain.pem`) |
 | **SA002_111** | Jio 4K OTT STB (MSTB) | `23.1.11` | **Android 11 (API 30)** | **695,047,856 bytes** (~662.8 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN537/SA002_111/kArxcKXoHi.zip) |
 | **BA002_111** | Jio 4K OTT STB (MSTB) | `23.1.11` | **Android 11 (API 30)** | **694,433,416 bytes** (~662.3 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN537/BA002_111/JOwJatziuX.zip) |
@@ -84,6 +85,12 @@ These devices use Google's Android Seamless A/B system partition architecture (`
 | **BA002_109** | Jio 4K OTT STB (MSTB) | `22.1.09` | **Android 11 (API 30)** | **683,483,200 bytes** (~651.8 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN445/BA002_109/Is6fkIEJJV.zip) |
 | **SA002_109 (Alt)** | Jio 4K OTT STB (MSTB) | `22.1.09` | **Android 11 (API 30)** | **664,306,522 bytes** (~633.5 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN445/SA002_109/HOwJatziuX.zip) |
 | **BA002_114** | Jio 4K OTT STB (MSTB) | `21.1.14` | **Android 11 (API 30)** | **656,700,525 bytes** (~626.3 MB) | [Download](http://fota.slv.kai.jiophone.net/BHTS/DIN390/BA002_114/ks6fkIEJJV.zip) |
+
+> [!NOTE]
+> **`SA002_19` (`JMSC200A` `25.1.9` — `InuBbpVTZj.zip`) Analysis & TO-DO / Unlock Notes:**
+> - **SHA-256:** `c6db957c3c190308d616d287c78081889e40b5aa3d795b3c559122740a87df72` (`payload.bin` stored uncompressed inside ZIP; `payload_properties.txt` `METADATA_SIZE=56309`).
+> - **Build Identity:** `post-build=SDMC/JMSC200A/ohm:11/25.1.9/8:user/release-keys`, `ro.build.display.id=JioSTB-JMSC200A-25.1.9`, `ro.build.date=Fri Sep 18 07:08:27 IST 2026`, `ro.build.version.security_patch=2024-02-05`, `ro.build.version.base_os=JioOS-2.0`, `ro.product.device=MSTB`, `ro.product.name=4KOTTSTB`, `ro.build.host=spot-instance`. Delivered directly to `JMSC200A` (`Build/19.1.10`) hardware (including Neolync `RNOS...` units) via plain HTTP `GET /BHTS/DIN1003/SA002_19/InuBbpVTZj.zip` (`User-Agent: Dalvik/2.1.0 ...`).
+> - **TR-069 (`TR069.apk`) TLS & Secret Key Behavior:** System CA `470af086.0` (`eMudhra`) and `/system/etc/security/acscerts/` are absent. On STBs (`Utility.isStb()`), `HttpClient.initCertificate()` initializes `SSLContext` with `trustAllCerts` (`checkServerTrusted` is a no-op) + `NullHostNameVerifier` (`verify` returns `true`), then `httpsPost()` calls `pinningPublicKey()`, which checks every certificate in `HttpsURLConnection.getServerCertificates()` for a public-key match against `assets/rootca.crt` (`CN=RILROOTCA`, `2024-08-06` to `2039-08-06`, SHA-256 `b810f7535a7d1505e1d8f0e74dbd06947a1458bea72f5b77308103f059677b5c`). **TODO:** Verify/test whether local ACS MITM (`mock_acs.py`) serving a custom leaf certificate + `assets/rootca.crt` appended in `certfile` bypasses `pinningPublicKey()` without needing `eMudhra`. `SecretKeyGeneration` still uses `ShahWieduu4cooja` for `MODEL_JMSC200A` (new keys in `25.1.9` are for `JTB810`, `JMS200C`, and `JSTQ820` models). Full breakdown in [`OTA_25_1_9_ANALYSIS.md`](OTA_25_1_9_ANALYSIS.md).
 
 ---
 
@@ -161,3 +168,17 @@ Deployed across commercial hotel chains, resort suites, and enterprise JioFiber 
 - **`bootloader.img`** (2.0 MB uncompressed) — SDMC U-Boot bootloader
 - **`system.new.dat.br`** (394.7 MB compressed) — SDMC system partition
 - **`vendor.new.dat.br`** (72.3 MB compressed) — SDMC vendor partition
+
+### JMSC200A / `SA002_19` (`25.1.9` Seamless A/B — `InuBbpVTZj.zip` `payload.bin`, `CrAU v2`)
+- **`system`** (1329.35 MB) — Android 11 system-as-root (`/system/priv-app/TR069`, `JioHttpUpdate`, `JioService`, etc.)
+- **`product`** (214.46 MB) — Product APKs & carrier customizations
+- **`vendor`** (214.35 MB) — Amlogic/SDMC HALs & drivers (`ro.build.expect.bootloader=01.01.210312.151827`)
+- **`boot`** (64.00 MB) — Kernel & ramdisk
+- **`system_ext`** (58.98 MB) — System extension partition
+- **`oem`** (32.00 MB) — OEM config (`ro.product.name=4KOTTSTB`, `ro.product.device=MSTB`, `oem.buildnumber=eng.sipjos.20230529.123730`)
+- **`vendor_boot`** (24.00 MB) — Vendor boot ramdisk/DTB
+- **`odm_ext`** (16.00 MB) — Extended ODM partition
+- **`bootloader`** (3.10 MB) — Bootloader image
+- **`dtbo`** (2.00 MB) — Device tree overlay
+- **`odm`** (0.91 MB) — ODM configuration
+- **`vbmeta`** (0.01 MB) & **`vbmeta_system`** (0.00 MB) — AVB 2.0 verification metadata

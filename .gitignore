@@ -13,3 +13,9 @@ fota_device_params.json
 fota_update_found.json
 device_credentials.json
 fota_firmware_url.txt
+*.etl
+*.pcapng
+*.flag
+hotspot-toolkit/logs/
+hotspot-toolkit/captures/
+experiments/unlock-25-1-9-test/logs/
