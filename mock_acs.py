@@ -311,6 +311,54 @@ CHALLENGED_IPS = {}  # ip -> float(timestamp) tracking single 401 challenges
 CHALLENGED_LOCK = threading.Lock()
 loglock = threading.Lock()
 
+# ---- Anti-loop: remember devices already ADB-unlocked this run ----
+# Root cause of the "continuous loop": every successful SetParameterValues
+# causes a TR-069 "VALUE CHANGE" event, so the STB immediately reconnects
+# with a fresh Inform. Without this tracking, each new Inform re-ran the
+# FULL discovery + ~20-item set-param queue from scratch forever (observed:
+# ~28 full unlock cycles in 3 minutes, one every ~3.5s). Once a device is
+# marked unlocked, later Informs from it get an empty task queue instead.
+ADB_UNLOCKED_DEVICES = set()  # keys: SerialNumber if known, else client IP
+ADB_UNLOCKED_LOCK = threading.Lock()
+ADB_UNLOCKED_FILE = os.path.join(BASE_DIR, "unlocked_devices.json")
+
+def _load_unlocked_devices():
+    try:
+        import json
+        with open(ADB_UNLOCKED_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, list):
+            ADB_UNLOCKED_DEVICES.update(data)
+    except Exception:
+        pass
+
+def _save_unlocked_devices():
+    try:
+        import json
+        with ADB_UNLOCKED_LOCK:
+            data = sorted(ADB_UNLOCKED_DEVICES)
+        with open(ADB_UNLOCKED_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+_load_unlocked_devices()
+
+def mark_device_unlocked(key):
+    if not key:
+        return
+    with ADB_UNLOCKED_LOCK:
+        if key in ADB_UNLOCKED_DEVICES:
+            return
+        ADB_UNLOCKED_DEVICES.add(key)
+    _save_unlocked_devices()
+
+def is_device_unlocked(key):
+    if not key:
+        return False
+    with ADB_UNLOCKED_LOCK:
+        return key in ADB_UNLOCKED_DEVICES
+
 def log(m, to_stdout=True):
     """High-level operational logging for terminal and mock_acs.log."""
     with loglock:
@@ -734,6 +782,10 @@ def start_parallel_adb_poller(target_ip):
 
 def send_next_task(s, cid, sess, dialect=None):
     d = dialect if dialect else sess.get("dialect", SoapDialect())
+    rpc_sent = sess.get("rpc_total_sent", 0)
+    if rpc_sent >= 80 and sess["tasks"]:
+        log(f"{cid} [WARN] Session RPC cap (80) reached; closing session cleanly to prevent loop.")
+        sess["tasks"].clear()
     if not sess["tasks"]:
         http_resp, resp_headers = build_cwmp_http_response(
             "HTTP/1.1 204 No Content",
@@ -743,7 +795,7 @@ def send_next_task(s, cid, sess, dialect=None):
         s.sendall(http_resp)
         status_msg = "SUCCESS - ADB UNLOCKED!" if sess.get("adb_unlocked") else "FINISHED (ADB status uncertain)"
         log(f"{cid} <<< 204 session closed. Final Status: {status_msg}")
-        if sess.get("adb_unlocked"):
+        if sess.get("adb_unlocked") and not sess.get("pre_unlocked"):
             dev_model = sess.get("model", "Jio STB")
             target_ip = cid.split(":")[0]
             banner = f"""
@@ -770,6 +822,7 @@ def send_next_task(s, cid, sess, dialect=None):
         return
     
     task = sess["tasks"].pop(0)
+    sess["rpc_total_sent"] = sess.get("rpc_total_sent", 0) + 1
     sess["current"] = task
     if FERROSTB_MODE:
         sess["rpc_counter"] = sess.get("rpc_counter", 0) + 1
@@ -1047,15 +1100,27 @@ def handle(conn, addr):
                 dialect = detect_dialect(body_str)
                 session_id = uuid.uuid4().hex[:16]
                 jsession = f"{session_id}.nvmbdprv126605"
+                device_key = dev_meta.get("SerialNumber") or addr[0]
+                already_unlocked = is_device_unlocked(device_key)
                 conn_sess = {
-                    "tasks": init_task_queue(dialect),
+                    "tasks": [] if already_unlocked else init_task_queue(dialect),
                     "current": None,
                     "dialect": dialect,
-                    "adb_unlocked": False,
+                    "adb_unlocked": already_unlocked,
+                    "pre_unlocked": already_unlocked,
+                    "device_key": device_key,
                     "discovered_branches": set(),
+                    "queued_tasks": set(),
                     "model": dev_meta.get("ProductClass", "Jio STB"),
                     "rpc_counter": 0,
                 }
+                if already_unlocked:
+                    log(f"{cid} [SKIP] Device '{device_key}' already ADB-unlocked this run; closing with empty queue to break Inform loop.")
+                for _t in conn_sess["tasks"]:
+                    _key = (_t.get("type"), _t.get("path") or _t.get("name"), _t.get("val"))
+                    conn_sess["queued_tasks"].add(_key)
+                    if _t.get("type") == "get_names" and _t.get("path"):
+                        conn_sess["discovered_branches"].add(_t["path"])
                 with SESSIONS_LOCK:
                     SESSIONS[session_id] = conn_sess
                     SESSIONS[jsession] = conn_sess
@@ -1146,6 +1211,7 @@ def handle(conn, addr):
                 if "SetParameterValuesResponse" in body_str:
                     if current and current.get("is_adb"):
                         sess["adb_unlocked"] = True
+                        mark_device_unlocked(sess.get("device_key"))
                         log(f"{cid} *** SUCCESS! STB ACCEPTED {current['desc']}! ADB IS FULLY UNLOCKED! ***")
                     else:
                         log(f"{cid} [OK] STB accepted: {current['desc'] if current else 'task'}")
@@ -1153,28 +1219,44 @@ def handle(conn, addr):
                     params = parse_parameter_names(body_str)
                     log(f"{cid} [DISCOVERY] STB returned {len(params)} parameter paths:")
                     discovered = sess.setdefault("discovered_branches", set())
+                    queued = sess.setdefault("queued_tasks", set())
+                    was_shallow = bool(current and current.get("next_level"))
                     new_actions = []
+
+                    def _queue_unique(act):
+                        key = (act.get("type"), act.get("path") or act.get("name"), act.get("val"))
+                        if key in queued:
+                            return
+                        queued.add(key)
+                        new_actions.append(act)
+
                     for name, writable in params:
                         log(f"{cid}   -> {name} (writable={writable})")
                         low = name.lower()
                         if name.endswith('.'):
-                            if any(k in low for k in ["jstb", "jio", "usb", "fota", "debug", "stb", "x_"]) and name not in discovered:
+                            # Only expand sub-branches discovered from a shallow (NextLevel=true) query.
+                            # NextLevel=false queries already returned the full subtree recursively.
+                            if was_shallow and any(k in low for k in ["jstb", "jio", "usb", "fota", "debug", "stb", "x_"]) and name not in discovered:
                                 discovered.add(name)
-                                new_actions.append({"type": "get_names", "path": name, "next_level": False, "desc": f"Sub-tree ({name})"})
+                                _queue_unique({"type": "get_names", "path": name, "next_level": False, "desc": f"Sub-tree ({name})"})
                         else:
-                            if "debug" in low and "date" in low:
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "2037-01-01_00:00:00", "is_adb": False, "desc": f"Discovered {name}"})
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "31-12-2037 23:59:59", "is_adb": False, "desc": f"Discovered {name}"})
+                            # Skip non-ADB Debugging.log.*.LogValidityDate / SSUConfigDate noise (triggers 9007 loops)
+                            if "debugging.log." in low or "ssuconfigdate" in low or ("command." in low and not _cli_args.clu_probe):
+                                continue
+                            if ("usb" in low and "date" in low) or "debugvaliditydate" in low:
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:dateTime", "val": "2037-12-31T23:59:59.000Z", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "2037-01-01_00:00:00", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "31-12-2037 23:59:59", "is_adb": False, "desc": f"Discovered {name}"})
                             elif "usbdebugging" in low or ("adb" in low and writable):
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": True, "desc": f"Discovered {name}"})
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "1", "is_adb": True, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": True, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "1", "is_adb": True, "desc": f"Discovered {name}"})
                             elif "fota" in low and "disable" in low:
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
                             elif "fota" in low and "downgradeenable" in low:
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:boolean", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:string", "val": "true", "is_adb": False, "desc": f"Discovered {name}"})
                             elif "fota" in low and "downgradevaliditydate" in low:
-                                new_actions.append({"type": "set_param", "name": name, "ptype": "xsd:dateTime", "val": "2037-12-31T23:59:59.000Z", "is_adb": False, "desc": f"Discovered {name}"})
+                                _queue_unique({"type": "set_param", "name": name, "ptype": "xsd:dateTime", "val": "2037-12-31T23:59:59.000Z", "is_adb": False, "desc": f"Discovered {name}"})
                     for a in reversed(new_actions):
                         sess["tasks"].insert(0, a)
                 else:
