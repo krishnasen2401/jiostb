@@ -19,3 +19,8 @@ fota_firmware_url.txt
 hotspot-toolkit/logs/
 hotspot-toolkit/captures/
 experiments/unlock-25-1-9-test/logs/
+
+# Large binaries kept locally for the toolkit to function, not versioned
+# (stripped from git history on 2026-12-11 -- repo was 104MB -> 376KB)
+apks/
+bin/
